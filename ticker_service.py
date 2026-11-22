@@ -75,7 +75,8 @@ class TickerService:
     """
     Основний сервіс для витягування біжучого рядка.
     """
-    
+
+    NEGATION_TOKENS = {'لا', 'لم', 'لن', 'ما', 'ليس', 'ليست', 'وليس', 'وليست'}
     def __init__(self, channel_id: str, profile_manager: ChannelProfileManager, output_dir: str):
         self.channel_id = channel_id
         self.profile_manager = profile_manager
@@ -134,7 +135,7 @@ class TickerService:
         self.stitch_dx_tolerance = self.profile.get('stitch_dx_tolerance', 15)
         self.stitch_dy_max_corr = self.profile.get('stitch_dy_max_corr', 12.0)
         self.stitch_dy_dead_zone = self.profile.get('stitch_dy_dead_zone', 0.3)
-        self.min_gap_width = self.profile.get('min_gap_width', 50)
+        self.min_gap_width = self.profile.get('min_gap_width', 20)
         self.min_speed_px_sec = self.profile.get('min_speed_px_sec', 20.0) 
         self.sep_isolation_px = float(self.profile.get('sep_isolation_px', 20.0))
         self.sep_squares = bool(self.profile.get('sep_squares', False))
@@ -197,7 +198,7 @@ class TickerService:
         self.ocr = None
 
         #Буфер кадрів та змінні для Stitching
-        self.frame_buffer = deque(maxlen=15)  # Зберігаємо останні  кадрів ROI
+        self.frame_buffer = deque(maxlen=32)  # Зберігаємо останні  кадрів ROI
         self.panorama = None
         self.last_sentence_end_x = 0
         self.frame_counter = 0
@@ -212,6 +213,10 @@ class TickerService:
         self._last_stitch_ts: float = 0.0     # час останнього стику (для dt між панорамами)
         self._dup_zone_px: float = 0.0        # 🆕 C-DROP: ширина зони дублювання
         self._dup_start_x: Optional[float] = None   # 🆕 C-DROP: її межа в координатах OCR
+        # 🆕 PATЧ 1: розширена зона пошуку CROSS-PANO
+        self._seam_search_radius = float(self.profile.get('seam_search_radius', 300.0))
+        self._seam_full_left_px = float(self.profile.get('seam_full_left_px', 600.0))
+        self._seam_full_right_px = float(self.profile.get('seam_full_right_px', 800.0))
 
         # ═══ TGT: Temporal Gap Tracking — підтримка меж у часі (телеметрія G1) ═══
         # значення — [count, last_seq]: лічильник + остання панорама з цим
@@ -236,7 +241,9 @@ class TickerService:
         self._content_change_reported = False  # «ЗМІНА» — 1 раз до відновлення руху
         #  П5: історія емісій для пост-фільтра дублів
         self.emitted_norm: List[str] = []
-        self.EMITTED_KEEP = 30        # скільки останніх емісій пам'ятати
+        self.emitted_ids: List[str] = []
+        self._supersedes_id: Optional[str] = None
+        self.EMITTED_KEEP = 60         # ~10 хв при темпі ~6 емісій/хв > петлі 5.5 хв
 
                 # 🆕 FLIP: Ініціалізація ізольованого обробника вертикального тікера
         self.ticker_motion = self.profile.get('ticker_motion', 'horizontal_scroll')
@@ -392,7 +399,10 @@ class TickerService:
             cleaned = cleaned.replace(pattern, '').strip()
             cleaned = cleaned.replace('-', '').strip()  # Видаляємо залишкові дефіси
         
-        # Якщо після видалення залишилося менше 2 символів — це був "сміттєвий" блок
+
+        # 🆕 N4: цифровий блок не виключаємо за довжину (1 цифра = факт)
+        if any(c in "0123456789٠١٢٣٤٥٦٧٨٩" for c in cleaned):
+            return False
         return len(cleaned) < 2
 
     def _get_ink_profile_and_gaps(self, img: np.ndarray) -> tuple:
@@ -865,6 +875,87 @@ class TickerService:
         )
 
         return dx
+
+
+    def _panorama_ready(self, now_ts: float) -> bool:
+        """
+        🆕 ADAPTIVE v2: панорама готова, коли біля ЖИВОГО ВХОДУ стоїть
+        роздільник речення — вакуум ≥ entry_gap_min_px, що ПОЧИНАЄТЬСЯ
+        в перших entry_lead_px зони. Або вичерпано ліміт часу / кадрів.
+
+        Перевірка — лише std стовпців на ОСТАННЬОМУ кадрі:
+        без зшивання, без OCR, без побічних ефектів.
+        """
+        n = len(self.frame_buffer)
+        f_min = int(getattr(self, "panorama_frames_min", 10))
+        f_max = int(getattr(self, "panorama_frames_max", 24))
+        t_max = float(getattr(self, "panorama_max_seconds", 25.0))
+        zone  = int(getattr(self, "entry_probe_px", 220))
+        need  = int(getattr(self, "entry_gap_min_px", 50))
+        lead  = int(getattr(self, "entry_lead_px", 12))
+
+        # новий цикл накопичення — таймер ще не стартував
+        if n < f_min:
+            self._adaptive_t0 = None
+            return False
+
+        # 🛡️ таймер від ПЕРШОЇ спроби, а не від найстарішого кадру
+        if getattr(self, "_adaptive_t0", None) is None:
+            self._adaptive_t0 = float(now_ts)
+        waited = float(now_ts) - float(self._adaptive_t0)
+
+        ready, why = False, ""
+
+        if waited >= t_max:
+            ready, why = True, f"ліміт часу {waited:.1f}с ≥ {t_max:.0f}с"
+        elif n >= f_max:
+            ready, why = True, f"стеля {f_max} кадрів"
+        else:
+            rec = self.frame_buffer[-1]
+            img = rec.get("image")
+            if img is None:
+                ready, why = True, "немає кадру"
+            else:
+                fade = int(rec.get("fade", 0) or 0)
+                h, w = img.shape[:2]
+                if self.is_rtl:
+                    a, b = fade + 4, min(w, fade + zone)      # RTL: вхід ЗЛІВА
+                else:
+                    a, b = max(0, w - fade - zone), max(0, w - fade - 4)
+
+                if b - a < 60:
+                    ready, why = True, f"зона замала ({b - a}px)"
+                else:
+                    gray = cv2.cvtColor(img[:, a:b], cv2.COLOR_BGR2GRAY)
+                    roi = gray[int(h * 0.20):, :]
+                    if roi.shape[0] < 10:
+                        ready, why = True, "ROI замалий"
+                    else:
+                        col_std = np.std(roi.astype(np.float32), axis=0)
+                        if not self.is_rtl:
+                            col_std = col_std[::-1]   # 🔧 LTR: індекс 0 = вхід справа
+                        run, run_start = 0, 0
+                        for i, v in enumerate(col_std):
+                            if v < 20.0:
+                                if run == 0:
+                                    run_start = i
+                                run += 1
+                                # 🔧 вакуум мусить ПОЧИНАТИСЯ на вході
+                                if run >= need and run_start <= lead:
+                                    ready = True
+                                    why = (f"роздільник {run}px на вході "
+                                           f"(зсув {run_start}px)")
+                                    break
+                            else:
+                                run = 0
+
+        if ready:
+            logger.info("✅ ADAPTIVE: %d кадрів, %.1fс — %s", n, waited, why)
+            self._adaptive_t0 = None
+        else:
+            logger.info("⏳ ADAPTIVE: %d/%d кадрів, %.1fс — роздільника на вході немає",
+                        n, f_max, waited)
+        return ready
 
 
     def _create_panorama(self) -> tuple[Optional[np.ndarray], List[Dict]]:
@@ -1349,8 +1440,10 @@ class TickerService:
                 )
 
             logger.info(
-                "Панорама: width=%d height=%d shifts=%d cum_dy=%.1fpx",
+                "Панорама: width=%d height=%d shifts=%d cum_dy=%.1fpx "
+                "[space=panorama_local anchor_frame=%d anchor_x=%.0f]",
                 panorama.shape[1], panorama.shape[0], len(shifts), cumulative_dy,
+                self.frame_counter, left_edge_x 
             )
 
             seam_xs, acc = [], 0
@@ -1950,9 +2043,6 @@ class TickerService:
         except cv2.error:
             return None
 
-
-
-
     def _compute_speed_from_shifts(
         self,
         shifts: List[Dict],
@@ -2460,37 +2550,42 @@ class TickerService:
         # Повертаємо від найстарішого до фрагмента (порядок читання)
         out.reverse()
         return out
-    
+
+
     # def _seam_head_candidates(self, panorama):
-    #     """E2: ширина зони пошуку на новій панорамі (для класу B попередньої —
-    #     це найстаріший «свіжий» контент, одразу лівіше dup zone).
-    #     dup_zone — ГЕОМЕТРИЧНА ОЦІНКА (span − v·dt), а не вимір; помилка в
-    #     десятки пікселів, тому зона — смуга навколо межі, а не точка."""
+    #     """🆕 КРОК 5.2: Зона пошуку залежить від напрямку."""
     #     if panorama is None:
     #         return 0.0, 200.0
     #     w = int(panorama.shape[1])
     #     ov = float((self._expected_prev_overlap_px() or {}).get("overlap_px", 0.0))
-    #     dup_start = max(0.0, w - ov) if ov > 0.0 else 0.0
-    #     # слово (100–150px) в обидва боки від оціненої межі dup zone
-    #     zone_w = min(w, dup_start + 150.0)
+        
+    #     if self.is_rtl:
+    #         # RTL: dup zone на ПРАВОМУ краю, живий вхід ЗЛІВА
+    #         dup_start = max(0.0, w - ov) if ov > 0.0 else 0.0
+    #         zone_w = min(w, dup_start + 150.0)
+    #     else:
+    #         # LTR: dup zone на ЛІВОМУ краю, живий вхід СПРАВА
+    #         dup_start = min(float(w), ov) if ov > 0.0 else float(w)
+    #         zone_w = min(float(w), dup_start + 150.0)
+        
     #     return dup_start, zone_w
 
+
     def _seam_head_candidates(self, panorama):
-        """🆕 КРОК 5.2: Зона пошуку залежить від напрямку."""
+        """🆕 КРОК 5.2: Зона пошуку залежить від напрямку.
+        ✅ FIX: зона збільшена з ±150px до ±300px — обрізані слова
+        часто «від'їжджають» далі від стику через затримку детекції."""
         if panorama is None:
-            return 0.0, 200.0
+            return 0.0, 300.0                    # ← 200→300
         w = int(panorama.shape[1])
         ov = float((self._expected_prev_overlap_px() or {}).get("overlap_px", 0.0))
-        
+        search_radius = getattr(self, "_seam_search_radius", 300.0)  # ← НОВЕ
         if self.is_rtl:
-            # RTL: dup zone на ПРАВОМУ краю, живий вхід ЗЛІВА
             dup_start = max(0.0, w - ov) if ov > 0.0 else 0.0
-            zone_w = min(w, dup_start + 150.0)
+            zone_w = min(w, dup_start + search_radius)
         else:
-            # LTR: dup zone на ЛІВОМУ краю, живий вхід СПРАВА
             dup_start = min(float(w), ov) if ov > 0.0 else float(w)
-            zone_w = min(float(w), dup_start + 150.0)
-        
+            zone_w = min(float(w), dup_start + search_radius)
         return dup_start, zone_w
 
     def _norm_word_e2(self, w: str) -> str:
@@ -2501,25 +2596,39 @@ class TickerService:
             return str(w or "").strip()
 
 
+    # def _fragment_tail_word(self, pf) -> str:
+    #     """
+    #     Найновіше слово фрагмента (обрізане).
+    #     ✅ FIX: той самий фільтр літер, що і в strip / s_words — інакше
+    #     число в кінці фрагмента зсувало верифікацію на одне слово.
+    #     """
+    #     norm = self._norm_word_e2(str(pf.get("text", "") or ""))
+    #     words = [w for w in norm.split()
+    #             if any(self._is_target_lang_char(ch) for ch in w)]
+    #     return words[-1] if words else ""
+    
     def _fragment_tail_word(self, pf) -> str:
         """
         Найновіше слово фрагмента (обрізане).
-        ✅ FIX: той самий фільтр літер, що і в strip / s_words — інакше
-        число в кінці фрагмента зсувало верифікацію на одне слово.
+        ✅ FIX: зберігаємо заперечення навіть якщо вони короткі (≤2 літери)
         """
         norm = self._norm_word_e2(str(pf.get("text", "") or ""))
         words = [w for w in norm.split()
                 if any(self._is_target_lang_char(ch) for ch in w)]
-        return words[-1] if words else ""
-
-    # def _candidate_head_word(self, b) -> str:
-    #     """
-    #     Найстаріше слово блоку-кандидата.
-    #     Універсально для RTL та LTR: це завжди перше слово в розбитому списку.
-    #     """
-    #     norm = self._norm_word_e2(str(b.get("text", "") or ""))
-    #     words = norm.split()
-    #     return words[0] if words else ""   # ✅ ЗАВЖДИ перше слово (голова)
+        
+        if not words:
+            return ""
+        
+        tail_w = words[-1]
+        
+        # 🆕 FIX: якщо останнє слово = заперечення, повертаємо його
+        # навіть якщо воно коротке (لا, لم, لن = 2 літери)
+        if tail_w in self.NEGATION_TOKENS:
+            logger.debug(f"🔒 NEGATION PRESERVED: tail_word='{tail_w}' (заперечення)")
+            return tail_w
+        
+        # Інакше стандартна логіка
+        return tail_w
 
     def _candidate_head_word(self, b) -> str:
         norm = self._norm_word_e2(str(b.get("text", "") or ""))
@@ -2539,24 +2648,10 @@ class TickerService:
         return cur
 
     def _match_pending_fragment(self, tail_w, candidates, dup_blocks):
-        """E2: L2 (текст) + L3 (надійність) для одного фрагмента; L1 (геометрія)
-        — у виклику (кандидати вже відфільтровані смугою стику). Три патерни
-        (який з них реальний — і має показати діагностичний запуск на логах):
-          prefix   — OCR нової панорами прочитав ПОВНЕ слово, і воно
-                     починається з tail: фрагмент вміщений у блок;
-          overlap  — блок починається з КІНЦЯ tail (k>=2 спільних літер):
-                     дубльована частина розділена по межі панорам;
-          continue — блок НЕ містить жодної літери tail: чисте продовження.
-                     Найризикованіший (саме він у прикладі 'المفاو'+'ضات'):
-                     приймається ЛИШЕ з перехресною перевіркою — у dup zone
-                     має бути ДУБЛІКАТ фрагмента (останнє слово ~ tail,
-                     fuzzy <=1), і кандидат має прилягати до дубліката
-                     (розріз слова по межі зон), а не бути окремим словом
-                     після пробілу. Без цих двох умов — жодних «правдоподібних
-                     слів» (заборона з плану етапу 2).
-        Повертає hit-dict або None (фрагмент залишається окремим)."""
-        if len(tail_w) < 3:          # L3a: ≤2 літери — прийменник/артикль
-            return None
+
+        if len(tail_w) < 3 and tail_w not in self.NEGATION_TOKENS:
+           return None, "tail<3"
+       
         best = None
         for b in candidates:
             w_c = self._candidate_head_word(b)
@@ -2692,23 +2787,13 @@ class TickerService:
         return words
 
     def _match_pending_fragment_full(self, pf, raw_blocks, dup_start, w_ocr):
-        """E2v2: зіставлення ЦІЛИМ реченням. Три рівні, як у v1:
-        L1' геометричний якір — tail-слово очікується біля bbox.x_min +
-            dup_start (рівно стільки нового контенту додалось лівіше від
-            попереднього краю — це і є зсув між панорамами); допуск
-            ±200px, бо dup_start — оцінка (span − v·dt), не вимір.
-        L2' текст — tail шукається серед УСІХ слів смуги (не тільки
-            головних!); попередні слова речення (ctx_prev + власні слова
-            фрагмента) звіряються від якоря в бік старіших, по lev1 кожне.
-        L3' надійність — повтори tail у смузі фіксуються (repeats), але
-            розрізняє їх геометрія; «правдоподібних слів» не вигадуємо;
-            вперед («до кінця речення») — лише ПОПЕРЕДЖЕННЯ: end_state,
-            continuation і split показують погане розпізнавання на стику
-            та розділеність, але не голосують за збіг.
-        Повертає (hit, None) або (None, причина-рядок) — причина йде в лог."""
+        
         tail_w = self._fragment_tail_word(pf)
-        if len(tail_w) < 3:          # L3a: ≤2 літери — прийменник/артикль
-            return None, "tail<3"
+
+    
+        if len(tail_w) < 3 and tail_w not in self.NEGATION_TOKENS:
+             return None, "tail<3"
+        
         # слова ЦІЛОГО речення: ctx_prev (старіші) + власний текст фрагмента
         s_words: List[str] = []
 
@@ -2729,8 +2814,10 @@ class TickerService:
         # )
         # ✅ FIX: вікно смуги дзеркалиться. Старі слова (які верифікуємо)
 #         в RTL праворуч від стику, в LTR — ліворуч.
-        new_px = getattr(self, "_seam_full_left_px", 500.0)    # бік нового контенту
-        old_px = getattr(self, "_seam_full_right_px", 700.0)   # бік старого контенту
+        # new_px = getattr(self, "_seam_full_left_px", 500.0)    # бік нового контенту
+        # old_px = getattr(self, "_seam_full_right_px", 700.0)   # бік старого контенту
+        new_px = getattr(self, "_seam_full_left_px", 600.0)   # ← 500→600
+        old_px = getattr(self, "_seam_full_right_px", 800.0)  # ← 700→800
         if self.is_rtl:
             lo, hi = dup_start - new_px, dup_start + old_px
         else:
@@ -2761,17 +2848,56 @@ class TickerService:
         # ✅ FIX: турецька аглютинація — хвіст доростає більше ніж на 3 літери
 #         (İstanbul → İstanbul'dakilerden)
         max_grow = 3 if (self.is_rtl or len(tail_w) < 4) else getattr(self, "_seam_tail_grow_ltr", 8)
+        # anchors = []
+        # tail_like = 0
+        # nearest_dx = None
+        # for i, sw in enumerate(strip):
+        #     w = sw["word"]
+         
+        #     like = (self._lev1(w, tail_w)
+        #             or (w.startswith(tail_w) and 1 <= len(w) - len(tail_w) <= max_grow))
+        #     if not like:
+        #         continue
+
+
+
+
+                # L1'+L2': якорі — tail-подібні слова...
         anchors = []
         tail_like = 0
         nearest_dx = None
+
+        # 🆕 FIX: якщо tail_w = заперечення, шукаємо його ТОЧНО, а не fuzzy
+        is_negation = tail_w in self.NEGATION_TOKENS
+
         for i, sw in enumerate(strip):
             w = sw["word"]
-            # like = (self._lev1(w, tail_w)
-            #         or (w.startswith(tail_w) and 1 <= len(w) - len(tail_w) <= 3))
-            like = (self._lev1(w, tail_w)
-                    or (w.startswith(tail_w) and 1 <= len(w) - len(tail_w) <= max_grow))
+            
+            if is_negation:
+                # Для заперечень: шукаємо ТОЧНУ відповідність або заперечення + наступне слово
+                if w == tail_w:
+                    like = True
+                elif w.startswith(tail_w) and len(w) > len(tail_w):
+                    # Наприклад: "لاتستخدم" замість "لا تستخدم"
+                    like = True
+                else:
+                    like = False
+            else:
+                # Стандартна логіка для звичайних слів
+                like = (self._lev1(w, tail_w)
+                        or (w.startswith(tail_w) and 1 <= len(w) - len(tail_w) <= max_grow))
+            
             if not like:
                 continue
+            
+            tail_like += 1
+            dx = sw["x"] - x_exp
+            if nearest_dx is None or abs(dx) < abs(nearest_dx):
+                nearest_dx = dx
+            if abs(dx) <= getattr(self, "_seam_full_anchor_px", 200.0):
+                anchors.append(i)
+
+                
             tail_like += 1
             dx = sw["x"] - x_exp
             if nearest_dx is None or abs(dx) < abs(nearest_dx):
@@ -2973,7 +3099,14 @@ class TickerService:
         w_ocr = int(panorama.shape[1])
         dup_start, zone_w = self._seam_head_candidates(panorama)
         # L1 геометрія: смуга стику — по слову (±150px) навколо межі dup zone
-        lo = max(0.0, dup_start - 150.0)
+        # lo = max(0.0, dup_start - 150.0)
+        # candidates = [
+        #     b for b in raw_blocks
+        #     if not (float(b["x_max"]) < lo or float(b["x_min"]) > zone_w)
+        # ]
+
+        search_radius = getattr(self, "_seam_search_radius", 300.0)  # ← 150→300
+        lo = max(0.0, dup_start - search_radius)
         candidates = [
             b for b in raw_blocks
             if not (float(b["x_max"]) < lo or float(b["x_min"]) > zone_w)
@@ -3303,17 +3436,36 @@ class TickerService:
         for a, b in runs:
             width = b - a
             # ✅ ВИПРАВЛЕНО: 35 замість 60, щоб не відсікати робочі 39-40px межі
-            if width >= max(self.min_gap_width, 35) and a > 30 and b < w - 30:
+            #if width >= max(self.min_gap_width, 35) and a > 30 and b < w - 30:
+            # ✅ FIX: прибраний жорсткий мінімум 35 — тепер працює від 20px
+            if width >= self.min_gap_width and a > 20 and b < w - 20:
                 # Додаткова перевірка: чи дійсно там немає чорнила?
                 # Сума пікселів чорнила в зоні має бути мінімальною
+                # ink_in_gap = ink_map[:, a:b].sum()
+                # gap_area = (b - a) * h_roi
+                # # Якщо чорнило займає менше 5% площі зони - це справжній пробіл
+                # if ink_in_gap < (gap_area * 0.05):  
+                #     gaps.append((a, b))
+                #     gap_kinds.append("vacuum")
+
                 ink_in_gap = ink_map[:, a:b].sum()
-                
-                # Розрахуємо площу зони, щоб поріг був адаптивним до висоти рядка
                 gap_area = (b - a) * h_roi
-                # Якщо чорнило займає менше 5% площі зони - це справжній пробіл
-                if ink_in_gap < (gap_area * 0.05):  
-                    gaps.append((a, b))
-                    gap_kinds.append("vacuum")
+
+                # ✅ FIX: для вузьких проміжків (20-35px) вимагаємо ПОВНУ порожнечу
+                # і висоту чорнила < 40% від висоти рядка (інакше це міжслівний пробіл)
+                if width < 35:
+                    # Вузький проміжок: перевіряємо чи є чорнило по вертикалі
+                    col_ink = ink_map[:, a:b].mean(axis=1)
+                    ink_height_frac = float((col_ink > 5).sum()) / max(1, h_roi)
+                    if ink_in_gap < (gap_area * 0.02) and ink_height_frac < 0.4:
+                        gaps.append((a, b))
+                        gap_kinds.append("vacuum")
+                        logger.debug(f"🟩 ВУЗЬКИЙ ВАКУУМ ({width}px, h={ink_height_frac:.0%}): x={a}-{b}")
+                else:
+                    # Широкий проміжок: стара логіка
+                    if ink_in_gap < (gap_area * 0.05):
+                        gaps.append((a, b))
+                        gap_kinds.append("vacuum")
 
         # ==========================================
         # 1b. 🆕 V2 ВАКУУМИ «як у Hadath»: широкий злитий пробіл = межа
@@ -3350,7 +3502,9 @@ class TickerService:
 
         for a, b in merged_runs:
             # 🔑 МІНІМАЛЬНА ШИРИНА 30px гарантує, що ми ловимо саме злиті 39-41px, а не випадкові пробіли
-            if (b - a) >= max(self.min_gap_width, 30) and a > 30 and b < w - 30:
+            #if (b - a) >= max(self.min_gap_width, 30) and a > 30 and b < w - 30:
+            # ✅ FIX: прибраний жорсткий мінімум 30
+            if (b - a) >= self.min_gap_width and a > 20 and b < w - 20:
                 if (a, b) not in gaps:
                     gaps.append((a, b))
                     gap_kinds.append("vacuum")
@@ -4097,6 +4251,34 @@ class TickerService:
             # ФІНАЛЬНИЙ РОЗРАХУНОК ОЦІНКИ ТА РІШЕННЯ (ЄДИНИЙ БЛОК)
             # ==========================================
             final_score = raw_score + dot_bonus + temporal_bonus
+          
+
+            # 🆕 Штраф за граматичний зв'язок (уникнення розриву єдиних речень)
+            grammar_penalty = 0
+            if right_tail and left_head:
+                if self.is_rtl:
+                    word_before_gap = right_tail[-1]
+                    word_after_gap = left_head[0]
+                else:
+                    word_before_gap = left_head[-1]
+                    word_after_gap = right_tail[0]
+
+                _PREPOSITIONS = {'في', 'من', 'على', 'إلى', 'عن', 'مع', 'بين', 'بعد',
+                                'قبل', 'حتى', 'منذ', 'داخل', 'خارج', 'فوق', 'تحت', 'حول'}
+                _IDAFAT_NOUNS = {'عناصر', 'قيادات', 'أعضاء', 'قوات', 'ميليشيات',
+                                'مصادر', 'مواقع', 'مناطق', 'أسلحة', 'عمليات'}
+
+                if self.ocr_lang == 'ar' and word_before_gap in _PREPOSITIONS and word_after_gap.startswith('ال'):
+                    grammar_penalty = 40
+                    logger.debug("🔗 GRAMMAR LINK (Prep+Art): '%s' + '%s' → -%d",
+                                word_before_gap, word_after_gap, grammar_penalty)
+
+                elif self.ocr_lang == 'ar' and word_before_gap in _IDAFAT_NOUNS and word_after_gap.startswith('ال'):
+                    grammar_penalty = 30
+                    logger.debug("🔗 GRAMMAR LINK (Idafa): '%s' + '%s' → -%d",
+                                word_before_gap, word_after_gap, grammar_penalty)
+
+            final_score -= grammar_penalty
             
             # РЯТУВАЛЬНИЙ БОНУС: вузька чиста крапка-маркер (•) без бічних пробілів
             if g <= 15 and vacuum_ratio >= 0.9 and vacuum_run_w <= 15:
@@ -4247,7 +4429,7 @@ class TickerService:
         for k in stale:
             del self._gap_history[k]
         if stale:
-            logger.debug("🧹 TGT: очищено %d застарілих ключів (за віком)", len(stale))
+            logger.info("🧹 TGT: очищено %d застарілих ключів (за віком)", len(stale))
 
  
 
@@ -4438,12 +4620,51 @@ class TickerService:
                 if boxes is None or len(boxes) == 0:
                     boxes = page.get('dt_boxes', [])
 
+                _DIGITS = "0123456789٠١٢٣٤٥٦٧٨٩"   # 🆕 N4: обидві системи
+                # СТАЛО
+                _NEGW = {'لا', 'لم', 'لن', 'ليس', 'ليست', 'وليس', 'وليست'}  # 🆕 N4-neg
+
+
                 for i, txt in enumerate(texts):
                     txt = txt.strip()
                     score = float(scores[i]) if i < len(scores) else 0.0
 
-                    if score <= 0.4 or len(txt) <= 2:
+                 
+                    # 🆕 N4: цифри — окремий клас, recall > precision
+                    # _t = txt.strip()
+                    # _has_d = any(c in _DIGITS for c in _t)
+                    # _pure_d = bool(_t) and all(c in _DIGITS for c in _t)
+                    # _floor = 0.05 if _pure_d else (0.15 if _has_d else 0.40)
+                    # if score <= _floor:
+                    #     if len(txt) <= 3 or _has_d:
+                    #         logger.info("🔎 LOW-CONF DROP: '%s' conf=%.2f (floor=%.2f)",
+                    #                     txt, score, _floor)
+                    #     continue
+                    # if _has_d and score <= 0.4:
+                    #     logger.info("🔢 N4: цифровий блок врятовано '%s' conf=%.2f", _t, score)
+
+
+                    # СТАЛО
+                    _t = txt.strip()
+                    _has_d = any(c in _DIGITS for c in _t)
+                    _pure_d = bool(_t) and all(c in _DIGITS for c in _t)
+                    _is_neg = _t in _NEGW                       # 🆕 N4-neg
+                    _floor = 0.05 if (_pure_d or _is_neg) else (0.15 if _has_d else 0.40)
+                    if score <= _floor:
+                        if len(txt) <= 3 or _has_d or _is_neg:
+                            logger.info("🔎 LOW-CONF DROP: '%s' conf=%.2f (floor=%.2f)",
+                                        txt, score, _floor)
                         continue
+                    if (_has_d or _is_neg) and score <= 0.4:
+                        logger.info("🔢 N4: врятовано '%s' conf=%.2f", _t, score)
+                  
+
+                    if len(txt) == 1 and txt != 'و' and not txt.isdigit():
+                        continue
+                    if (len(txt) == 2 and not any(c.isdigit() for c in txt)
+                            and not all('\u0621' <= c <= '\u064A' for c in txt)):
+                        continue
+
                     if self._is_excluded_block(txt):
                         continue
                     # блок без ЖОДНОЇ літери цільової мови і не число → сміття
@@ -4464,19 +4685,15 @@ class TickerService:
                     # 1. Конвертуємо арабсько-індійські (٠-٩) у західні (0-9)
                     txt = re.sub(r'[٠-٩]', lambda m: str(ord(m.group()) - ord('٠')), txt)
                     
-                    # 2. Розділяємо злиплі цифри з літерами: "من16" → "من 16", "16مليار" → "16 مليار"
-                    txt = re.sub(r'(?<=[\u0600-\u06FF])(?=\d)', ' ', txt)  # літера+цифра
-                    txt = re.sub(r'(?<=\d)(?=[\u0600-\u06FF])', ' ', txt)  # цифра+літера
-                    
+                    # 2. Розділяємо злиплі цифри з літерами, АЛЕ не чіпаємо
+                    #    арабську пунктуацію (، ؛ ؟ ٪) — інакше "50٪" → "50 ٪"
+                    txt = re.sub(r'(?<=[\u0600-\u06FF])(?<![،؛؟٪])(?=\d)', ' ', txt)
+                    txt = re.sub(r'(?<=\d)(?=[\u0600-\u06FF])(?![،؛؟٪])', ' ', txt)
+
                     # 3. Розділяємо цифри зі сполучником "و" (і/та): "155و255" → "155 و 255"
                     txt = re.sub(r'(\d)و(\d)', r'\1 و \2', txt)
                     txt = re.sub(r'(\d)و(?!\d)', r'\1 و', txt)  # "1500و" → "1500 و"
                     txt = re.sub(r'(?<!\d)و(\d)', r'و \1', txt)  # "و25" → "و 25"
-
-                     # 2. Розділяємо злиплі цифри з літерами, АЛЕ не чіпаємо
-                    #    арабську пунктуацію (، ؛ ؟ ٪) — інакше "50٪" → "50 ٪"
-                    txt = re.sub(r'(?<=[\u0600-\u06FF])(?<![،؛؟٪])(?=\d)', ' ', txt)
-                    txt = re.sub(r'(?<=\d)(?=[\u0600-\u06FF])(?![،؛؟٪])', ' ', txt)
 
                     
                     # 4. Прибираємо подвійні пробіли
@@ -4714,16 +4931,45 @@ class TickerService:
                         is_valid_boundary = False
                         if kind == "dot":
                             is_valid_boundary = True
+                        # elif kind == "vacuum":
+                        #     gap_width = vac_end - vac_start
+                        #     if gap_width >= self.min_gap_width:
+                        #         is_valid_boundary = True
+
                         elif kind == "vacuum":
-                            gap_width = vac_end - vac_start
-                            if gap_width >= self.min_gap_width:
-                                is_valid_boundary = True
+                                vac_width = vac_end - vac_start
+                                if vac_width >= self.min_gap_width:
+                                    is_valid_boundary = True
                         
                         # Перевіряємо, що блоки не перекриваються і розділювач лежить саме між їхніми краями
                         if is_valid_boundary and gap_left <= gap_right and gap_left <= sep_center <= gap_right:
                             is_sentence_boundary = True
                             pair_boundary = (int(vac_start), int(vac_end))
                             confirmed_boundaries.append(pair_boundary)
+                                            # 🆕 НОВИЙ ЛОГ: Детальна структура межі для coordinates_tap
+                            left_b = raw_blocks[i - 1]
+                            right_b = raw_blocks[i]
+                            ga = gap_analyses[i - 1]
+                            
+                            # Безпечне отримання Y-координат з bounding box блоків (box = [[x1,y1], [x2,y2], ...])
+                            left_y_min = min(pt[1] for pt in left_b.get("box", [[0,0],[0,0],[0,0],[0,100]]))
+                            left_y_max = max(pt[1] for pt in left_b.get("box", [[0,0],[0,0],[0,0],[0,100]]))
+                            right_y_min = min(pt[1] for pt in right_b.get("box", [[0,0],[0,0],[0,0],[0,100]]))
+                            right_y_max = max(pt[1] for pt in right_b.get("box", [[0,0],[0,0],[0,0],[0,100]]))
+                            
+                            y_start = int(min(left_y_min, right_y_min))
+                            y_end = int(max(left_y_max, right_y_max))
+                            width = int(vac_end - vac_start)
+                            
+                            # score беремо з gap_analysis (це final_score з логу GAP ANALYSIS)
+                            score = ga.get("raw_score", 0.0) 
+                            decision = ga.get("decision", "UNKNOWN")
+                            
+                            logger.info(
+                                f"📐 ДЕТАЛІ МЕЖІ: id={gap_idx} x=[{int(vac_start)},{int(vac_end)}] "
+                                f"y=[{y_start},{y_end}] w={width} "
+                                f"left_blk={i-1} right_blk={i} type={kind} decision={decision} score={score:.1f}"
+                            )
                             break
                                         
 
@@ -4910,6 +5156,37 @@ class TickerService:
                 group_text = re.sub(r'\s*[-—]\s*', ' ', group_text)
                 group_text = re.sub(r'\s+', ' ', group_text).strip()
                 group_text = re.sub(r'[٠-٩]', lambda m: str(ord(m.group()) - ord('٠')), group_text)
+                if self.ocr_lang == 'ar':
+                    _ws = group_text.split()
+                    _short_ok = {'و','في','من','مع','لا','لم','لن','ما','أن','إن','إذ','قد','هل','بل'}
+
+                    _bare = lambda w: w.replace('\u0640', '')   # татвіль не рахується за знак
+                    _ws = [w for i, w in enumerate(_ws)
+                           if not (len(_bare(w)) == 1 and '\u0621' <= _bare(w) <= '\u064A' and _bare(w) != 'و')
+                           and not (len(_bare(w)) <= 2 and not _bare(w).isdigit() and _bare(w) not in _short_ok
+                                    and i + 1 < len(_ws) and _bare(_ws[i+1]).startswith(_bare(w))
+                                    and len(_bare(_ws[i+1])) > len(_bare(w)))]
+
+                    _split = []
+                    for w in _ws:
+                        # _hit = next((_s for _s in ('لا', 'أي', 'لم', 'لن', 'قد', 'بل', 'إن')
+                        #              if w.endswith(_s)
+                        #              and len(w) - len(_s) >= 4
+                        #              and w[:-len(_s)].startswith('ال')), None)
+
+
+                        _hit = next((_s for _s in ('لا', 'أي', 'لم', 'لن', 'قد', 'بل', 'إن')
+                                     if w.endswith(_s)
+                                     and len(w) - len(_s) >= 4
+                                     and w[:-len(_s)].startswith('ال')
+                                     and w[:-len(_s)].endswith(('ة', 'ه'))), None)
+                        if _hit:
+                            logger.info("🔓 N1: '%s' → '%s' + '%s'", w, w[:-len(_hit)], _hit)
+                            _split.extend([w[:-len(_hit)], _hit])
+                        else:
+                            _split.append(w)
+                    _ws = _split
+                    group_text = ' '.join(_ws)
                 
                 if len(group_text) < 5:
                     continue
@@ -4926,22 +5203,6 @@ class TickerService:
                         logger.info("🟧 C-DROP [%.0f..%.0f] dup_start=%.0f: %s",
                                     gx0, gx1, _ds, group_text[:40])
                         continue
-
-
-                # 🛡️ ПРАВИЛО 1 (Виправлено B1): G доповнює буфер (G ⊇ current).
-                # Додаємо 'not is_last', щоб не зберігати парціальну "голову", яка ще росте.
-                # Замість прямої мутації тексту, ми скидаємо старий буфер і починаємо з кращої версії.
-                # if cur_w and not is_last and len(g_w) > len(cur_w) and contains_seq(g_w, cur_w):
-                #     save_now()  # Скидаємо неповний/гірший буфер
-                #     self.assembler.add_fragment(TickerFragment(
-                #         text=group_text, timestamp=timestamp, frame_index=self.frame_counter,
-                #         confidence=float(np.mean([b['score'] for b in group])),
-                #         boundaries=[], boundary_confirmed=False,
-                #         x_min=min(b['x_min'] for b in group), x_max=max(b['x_max'] for b in group)
-                #     ))
-                #     cur = self.assembler.current_message
-                #     cur_w = g_w
-                #     continue
 
                 if cur_w and not is_last and len(g_w) > len(cur_w) and contains_seq(g_w, cur_w):
                     # 🆕 D1: буфер є префіксом нової повної версії. Емісія буфера = дублікат.
@@ -5098,12 +5359,6 @@ class TickerService:
                 self._save_completed_messages()
 
             assembler_stats = self.assembler.get_statistics()
-            # logger.info(
-            #     f"⬜ АСЕМБЛЕР: збережено={assembler_stats.get('messages_completed', 0)}, "
-            #     f"дублікатів={assembler_stats.get('dropped_no_novelty', 0)}, "
-            #     f"поточна довжина={len(self.assembler.current_message.text) if self.assembler.current_message else 0}"
-            # )
-
             logger.info(
                 f"⬜ АСЕМБЛЕР: збережено={assembler_stats.get('messages_emitted', 0)}, "
                 f"дублікатів={assembler_stats.get('dropped_no_novelty', 0)}, "
@@ -5163,15 +5418,6 @@ class TickerService:
             fade = self._detect_left_fade(ticker_roi)
         else:
             fade = self._detect_right_fade(ticker_roi)
-
-        # prev_gray = self.frame_buffer[-1].get("gray") if self.frame_buffer else None
-        # if prev_gray is not None:
-        #     # Порівнюємо ліві 85% ширини: правий край — годинник,
-        #     # він тікає щосекунди і не має заважати детекції паузи.
-        #     cmp_w = int(gray.shape[1] * 0.85)
-        #     diff_mean = float(cv2.absdiff(gray[:, :cmp_w], prev_gray[:, :cmp_w]).mean())
-        # else:
-        #     diff_mean = 1e9   # буфер порожній → перший кадр приймаємо завжди
 
 
         prev_gray = self.frame_buffer[-1].get("gray") if self.frame_buffer else None
@@ -5247,7 +5493,10 @@ class TickerService:
 
 
                 # 5. Кожні  кадрів будуємо панораму і розпізнаємо
-        if len(self.frame_buffer) >= 10:
+        # if len(self.frame_buffer) >= 10:
+        #     self.panorama, shifts = self._create_panorama()
+
+        if self._panorama_ready(timestamp):
             self.panorama, shifts = self._create_panorama()
 
             # 🆕 Швидкість рахуємо на КОЖНІЙ панорамі (Варіант 4)
@@ -5494,13 +5743,23 @@ class TickerService:
         Повертає причину відсіювання або None (пропустити).
         """
         #words = self.assembler.normalize_arabic_text(text).split()
-        words = self._normalize_text(text).split()  # ✅
+        self._supersedes_id = None                  # D15: скидаємо на кожен виклик
+        words = self._normalize_text(text).split()
         if len(words) < 3:
-            return None                      # надкоротке ловить Фільтр 1
-        for saved in list(self.emitted_norm)[-self.EMITTED_KEEP:]:
+            return None
+        _hist = list(zip(self.emitted_ids, self.emitted_norm))[-self.EMITTED_KEEP:]
+        for saved_id, saved in _hist:               # 🆕 D15
             sw = saved.split()
+
             if not sw:
                 continue
+            # _k = 0
+            # while _k < min(len(words), len(sw)) and self._fuzzy_eq(words[_k], sw[_k]):
+            #     _k += 1
+            # if _k >= 3 and _k == len(words) and len(words) <= 4:
+            #     if not any(m in text for m in self._ATTRIB):
+            #         return "subset_of_emitted"
+            #     continue    # це голова НОВОЇ новини, не дубль
             # 1) кандидат повністю лежить у вже емітованому → хвіст/дубль
             if self._fuzzy_contains_seq(sw, words):
                 return "subset_of_emitted"
@@ -5511,11 +5770,27 @@ class TickerService:
             if self._fuzzy_contains_seq(words, sw):
                 if len(words) < len(sw) + 3:
                     return "near_repeat"
-                # ✅ FIX: було return None — свіжіші емісії не перевірялись
+                # FIX: було return None — свіжіші емісії не перевірялись
+                self._supersedes_id = saved_id
                 continue
 
-            if (len(words) <= len(sw) + 2
-                    and self._fuzzy_word_overlap(words, sw) >= 0.65):
+            a, b = words, sw
+
+             #BUG-8: симетричний fuzzy-overlap ДО зрізу атрибуції
+            if (len(a) >= 6 and len(b) >= 6
+                    and abs(len(a) - len(b)) <= 2
+                    and self._fuzzy_word_overlap(a, b) >= 0.80):
+                return "word_overlap_duplicate"
+            
+            k = 0
+            while k < min(len(a), len(b)) and self._fuzzy_eq(a[k], b[k]):
+                k += 1
+            if k >= 3:                      # спільна атрибуція ≥3 слів
+                a, b = a[k:], b[k:]
+                if not b and len(a) >= 3:
+                    self._supersedes_id = saved_id
+            if (len(a) >= 3 and len(a) <= len(b) + 2
+                    and self._fuzzy_word_overlap(a, b) >= 0.65):
                 return "word_overlap_duplicate"
         return None
 
@@ -5560,17 +5835,45 @@ class TickerService:
                     raw_text = msg.text or ""          # 🔧 П5: ДО .strip()!
                     clean_text = raw_text.strip()
 
-                            # 🆕 D12: підозра на пропущені нулі в діапазоні "بين X و Y"
                     _rng = re.search(r'بين\s+(\d+)\s+و\s+(\d+)', clean_text)
                     _num_suspect = bool(_rng) and int(_rng.group(1)) >= int(_rng.group(2)) * 10
                     if _num_suspect:
                         logger.info("🔢 D12: підозрілий діапазон %s..%s (ймовірно пропущені нулі)",
                         _rng.group(1), _rng.group(2))
-                     # 🆕 D10: татвіль на кінці слова = обрізаний гліф (إيـ, العسكريـ, أوكرانـ)
-                    if re.search(r'\u0640(?=\s|$)', clean_text) or re.search(r'(?:^|\s)\u0640', clean_text):
-                        logger.info("🗑️ D10: обрив слова (татвіль): %s", clean_text[-40:])
-                        continue
-                    clean_text = clean_text.replace('\u0640', '')   # решту татвілю прибираємо
+
+                    # 🆕 D12b: «число + و + тисяча/мільйон» — розірване велике число
+                    if not _num_suspect and re.search(
+                            r'\d+\s+و\s+(ألف|الف|مليون|مليار)', clean_text):
+                        _num_suspect = True
+                        logger.info("🔢 D12b: підозріле «число+و+тисяча»: %s", clean_text[:70])
+
+                     # 🆕 D12c: речення кінчається голим числом — іменник не доїхав
+                    if not _num_suspect and re.search(r'\d+\s*$', clean_text):
+                        _num_suspect = True
+                        logger.info("🔢 D12c: голе число в кінці: ...%s", clean_text[-50:])
+
+                    if not _num_suspect:
+                        for _m in re.finditer(r'\b(ألف|الف|مليون|مليار)\b', clean_text):
+                            _pre = clean_text[:_m.start()].rstrip()
+                            if not _pre or not _pre[-1].isdigit():
+                                _num_suspect = True
+                                logger.info("🔢 D12d: «%s» без числа: %s",
+                                            _m.group(1), clean_text[:70])
+                                break
+
+                    _ws0 = clean_text.split()
+                    _last_w = _ws0[-1] if _ws0 else ""
+                    _d10_trimmed = False
+                    if '\u0640' in _last_w:
+                        if len(_ws0) >= 5:
+                            logger.info("✂️ D10b: зрізано обірваний хвіст '%s' (%d сл. лишилось)",
+                                        _last_w, len(_ws0) - 1)
+                            clean_text = ' '.join(_ws0[:-1])
+                            _d10_trimmed = True
+                        else:
+                            logger.info("🗑️ D10: обрив слова (татвіль у хвості): %s", clean_text[-40:])
+                            continue
+                    clean_text = clean_text.replace('\u0640', '')
                     if not clean_text:
                         continue
 
@@ -5609,28 +5912,88 @@ class TickerService:
                             # Арабські прийменники
                             valid_short_words = {'و', 'في', 'من', 'إلى', 'عن', 'على', 
                                                 'لا', 'لم', 'لن', 'هو', 'هي', 'ال'}
+
                         def _is_num(w_: str) -> bool:
                             return bool(w_) and all(c in "0123456789٠١٢٣٤٥٦٧٨٩" for c in w_)
+
+                        # 🆕 Блок-лист: розділяємо на ДВІ категорії
+                        # (а) ОКРЕМІ прийменники — точна відповідність
+                        _BAD_EXACT_AR = {'على', 'في', 'من', 'إلى', 'عن'}
+                        # (б) ПРИЄДНАНІ прийменники — префіксна перевірка
+                        _BAD_PREFIX_AR = ('لل', 'بال', 'وال', 'فال', 'ك ال', 'ب ال')
+
+                        def _bad_start(word: str) -> bool:
+                            if word in _BAD_EXACT_AR:
+                                return True
+                            for p in _BAD_PREFIX_AR:
+                                if word.startswith(p) and len(word) > len(p):
+                                    return True
+                            return False
+
                         if len(first_word) < 3 and not _is_num(first_word) and first_word not in valid_short_words:
                             is_truncated = True
                             truncation_reason = "broken_start_word"
+                        elif self.ocr_lang == 'ar' and _bad_start(first_word):
+                            is_truncated = True
+                            truncation_reason = "starts_with_preposition"
                         elif len(last_word) < 3 and not _is_num(last_word) and last_word not in valid_short_words:
                             is_truncated = True
                             truncation_reason = "broken_end_word"
-
-                        # 🔧 П5: по СИРОМУ тексті — після .strip() хвостового
-                        # пробілу немає і цей regex був мертвий
                         elif re.search(r'(و\s+$|في\s+$|من\s+$|إلى\s+$|ال\s+$|بـ\s+$)', raw_text):
                             is_truncated = True
                             truncation_reason = "ends_with_preposition"
 
+                    # if is_truncated:
+                    #     logger.warning(
+                    #         "🟥 ВІДКИДАЄМО ОБРИВОК: reason=%s | Текст: %r", truncation_reason, clean_text[-40:]
+                    #     )
+                    #     continue
+
+                    # СТАЛО
                     if is_truncated:
-                        logger.warning(
-                            "🟥 ВІДКИДАЄМО ОБРИВОК: reason=%s | Текст: %r",
-                            truncation_reason,
-                            clean_text[-40:]
-                        )
-                        continue
+                        if (len(words) >= 6 and truncation_reason in
+                                ("broken_start_word", "broken_end_word")):
+                            _start = (truncation_reason == "broken_start_word")
+                            _cut = words[0] if _start else words[-1]
+                            words = words[1:] if _start else words[:-1]
+                            clean_text = ' '.join(words)
+                            logger.info("✂️ F2c: зрізано зламаний край '%s' (%d сл. лишилось)",
+                                        _cut, len(words))
+                            # is_truncated/reason лишаються — це чесно
+                        else:
+                            logger.warning(
+                                "🟥 ВІДКИДАЄМО ОБРИВОК: reason=%s | Текст: %r",
+                                truncation_reason, clean_text[-40:]
+                            )
+                            continue
+
+                    if self.ocr_lang == 'ar' and len(words) >= 5:
+                        _P = '"\'«»()[]،؛:؟!.' + '\u0640'
+                        _isnum = lambda w: bool(w) and all(
+                            c in "0123456789٠١٢٣٤٥٦٧٨٩" for c in w)
+                        _FUNC = {'و','في','من','على','إلى','عن','مع','أو','ثم','بين','بعد','قبل',
+                                 'أن','إن','كي','لكن','ما','قد','لا','لم','لن','ليس','وليس',
+                                 'ال','التي','الذي'}
+                        # B1: голе число + служебне слово = втрачена голова/атрибуція
+                        if _isnum(words[0]) and words[1] in _FUNC:
+                            is_truncated = True
+                            truncation_reason = truncation_reason or "number_start_no_head"
+                        # B2: хвіст-обрубок артикля (الم / ال / "ال) → зрізаємо
+                        _tail = words[-1].strip(_P)
+                        if len(words) >= 5 and 0 < len(_tail) <= 3 and _tail.startswith('ال'):
+                            logger.info("✂️ F2b: зрізано обрізок хвоста '%s'", words[-1])
+                            words = words[:-1]
+                            clean_text = ' '.join(words)
+                            is_truncated = True
+                            truncation_reason = truncation_reason or "dead_tail_article"
+                        # B3: висяче служебне слово в кінці → зрізаємо + прапорець
+                        if len(words) >= 5 and words[-1].strip(_P) in _FUNC:
+                            logger.info("✂️ F2b: зрізано висяче '%s'", words[-1])
+                            words = words[:-1]
+                            clean_text = ' '.join(words)
+                            is_truncated = True
+                            truncation_reason = truncation_reason or "dangling_function_word"
+
 
                     # Узгодження прапорців обрізання (виправлення суперечності в даних)
                     # Якщо асемблер позначив це як обрізання краєм панорами, 
@@ -5638,6 +6001,19 @@ class TickerService:
                     if getattr(msg, "completion_reason", "") == "edge_truncation":
                         is_truncated = True
                         truncation_reason = truncation_reason or "edge"
+
+                     # 🆕 D10b: прапорець для зрізаного татвіль-хвоста
+                    if _d10_trimmed and not is_truncated:
+                        is_truncated = True
+                        truncation_reason = "tatweel_tail_trimmed"
+
+                    if not is_truncated and msg.fragments:
+                        _fx = getattr(msg.fragments[0], "x_min", None)
+                        if _fx is not None and _fx <= 30:
+                            is_truncated = True
+                            truncation_reason = "head_at_entry_edge"
+                            logger.info("✂️ B4: голова на краю входу (x_min=%.0f): %s",
+                                        _fx, clean_text[:50])
 
                     # 🛡️ ФІЛЬТР 3: явні склейки двох новин
                     # 🆕 КРОК 6.3: Мовно-залежні маркери каналу
@@ -5677,16 +6053,70 @@ class TickerService:
                     logger.info(f"\n🟢 TICKER #{self.ticker_count}:")
                     logger.info(f"   {clean_text}")
 
+                    _NEG_STRONG = {'لا', 'ليس', 'ليست', 'لم', 'لن', 'ليسوا', 'ليستا', 'وليس', 'وليست'}
+                    _NEG_ANY = _NEG_STRONG | {'ما', 'غير', 'دون'}
+                    _cw = self._normalize_text(clean_text).split()
+                    _neg_final = {w for w in _cw if w in _NEG_STRONG}
+                    _neg_seen = set()
+                    for _f in msg.fragments:
+                        _neg_seen |= {w for w in self._normalize_text(_f.text).split()
+                                      if w in _NEG_STRONG}
+                    _neg_suspect, _neg_reason = False, None
+                    # (a) негація була у фрагменті, але зникла при злитті
+                    if len(_cw) >= 6 and (_neg_seen - _neg_final):
+                        _neg_suspect = True
+                        _neg_reason = "negation_lost_in_merge:%s" % ",".join(
+                            sorted(_neg_seen - _neg_final))
+                    # (b) «بل» без негації перед ним — граматично неможливо
+                    # if not _neg_suspect and 'بل' in _cw:
+                    #     _i = _cw.index('بل')
+                    #     if not any(w in _NEG_ANY for w in _cw[max(0, _i - 4):_i]):
+                    #         _neg_suspect, _neg_reason = True, "bal_without_negation"
+
+                    if not _neg_suspect and 'بل' in _cw:
+                        _i = _cw.index('بل')
+                        if not any(w in _NEG_ANY for w in _cw[max(0, _i - 4):_i]):
+                            _neg_suspect, _neg_reason = True, "bal_without_negation"
+
+                    # 🆕 (c) Семантична перевірка: дієслова дозволу/надання без заперечення
+                    if not _neg_suspect and self.ocr_lang == 'ar':
+                        _ALLOW_VERBS = {'تمنح', 'يمنح', 'تمنحه', 'يمنحه', 'تعطي', 'يعطي',
+                                        'تسمح', 'يسمح', 'يبيح', 'تبيح', 'منح', 'أعطى'}
+                        for verb in _ALLOW_VERBS:
+                            if verb in _cw:
+                                if not _neg_final and not _neg_seen:
+                                    _neg_suspect = True
+                                    _neg_reason = f"missing_negation_for_verb:{verb}"
+                                break
+
+                        if not _neg_suspect:
+                            _NEED_NEG_PATTERNS = [
+                                (r'\bتزال\b', 'لا تزال'),      # "все ще" → потребує "لا"
+                                (r'\bيزال\b', 'لا يزال'),
+                                (r'\bتوجد?\s+خلافات?\b', 'لا خلافات'),  # "є розбіжності" → "немає"
+                            ]
+                            for pattern, expected in _NEED_NEG_PATTERNS:
+                                if re.search(pattern, clean_text) and not _neg_final and not _neg_seen:
+                                    _neg_suspect = True
+                                    _neg_reason = f"missing_negation_pattern:{expected}"
+                                    break
+                    if _neg_suspect:
+                        logger.warning("🔴 NEGATION SUSPECT (%s): %s",
+                                       _neg_reason, clean_text[:70])
+
                     record = {
                         "message_id": msg.message_id,
                         "channel": msg.channel,
-                        "text": msg.text,
+                        #"text": msg.text,
+                        "text": clean_text,
                         "started_at": msg.started_at,
                         "completed_at": msg.completed_at,
                         "completeness": msg.completeness,
                         "ocr_confidence": msg.ocr_confidence,
                         "is_truncated": is_truncated,   #що цифру треба перевірити за зовнішніми джерелами, а не довіряти їй.
-                        "number_suspect": _num_suspect,  
+                        "number_suspect": _num_suspect,
+                        "negation_suspect": _neg_suspect,      
+                        "negation_reason": _neg_reason,       
                         "truncation_reason": truncation_reason,
                         "fragment_count": len(msg.fragments),
                         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
@@ -5694,6 +6124,12 @@ class TickerService:
                         "boundary_frames": getattr(msg, "boundary_frames", []),
                         "completion_reason": getattr(msg, "completion_reason", "unknown"),
                     }
+
+                    if self._supersedes_id:
+                        record["supersedes"] = self._supersedes_id
+                        record["is_correction"] = True
+                        logger.info("🔁 CORRECTION: заміщає %s", self._supersedes_id)
+                    self._supersedes_id = None
                     f.write(json.dumps(record, ensure_ascii=False) + '\n')
                     saved_n += 1                    # інкрементуємо лічильник
                      
@@ -5715,9 +6151,15 @@ class TickerService:
                     try:
                         #norm = self.assembler.normalize_arabic_text(clean_text)
                         norm = self._normalize_text(clean_text)
+                        # self.emitted_norm.append(norm)
+                        # if len(self.emitted_norm) > self.EMITTED_KEEP * 3:
+                        #     del self.emitted_norm[:-self.EMITTED_KEEP * 2]
+
                         self.emitted_norm.append(norm)
+                        self.emitted_ids.append(msg.message_id)          # 🆕 D15
                         if len(self.emitted_norm) > self.EMITTED_KEEP * 3:
                             del self.emitted_norm[:-self.EMITTED_KEEP * 2]
+                            del self.emitted_ids[:-self.EMITTED_KEEP * 2] # 🆕 D15
                     except Exception:
                         pass
 

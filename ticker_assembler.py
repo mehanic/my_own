@@ -10,7 +10,7 @@ from datetime import datetime
 import difflib
 import uuid
 from collections import deque
-
+from collections import Counter, deque
 logger = logging.getLogger(__name__)
 
 @dataclass
@@ -78,6 +78,7 @@ class TickerAssembler:
         self.current_message: Optional[TickerMessage] = None
         self.completed_messages: List[TickerMessage] = []
         self.recent_messages: deque = deque(maxlen=6)
+        self.word_freq: Counter = Counter()
 
         self.stats = {
             'total_fragments_received': 0,
@@ -87,6 +88,7 @@ class TickerAssembler:
             'messages_emitted': 0,
             'messages_completed': 0,
             'dropped_prefix_buffer': 0,
+            'rejected_reasons': Counter(),
         }
         
 
@@ -111,6 +113,93 @@ class TickerAssembler:
         text = re.sub(r'\s+', ' ', text).strip()
         
         return text
+
+
+    def _aligned_union(self, old_words, new_words, norm_old, norm_new):
+        """A9: вирівнювання слів через SequenceMatcher (вставка/видалення/заміна).
+        Повертає (merged_text, coverage, matched) або None."""
+        if min(len(norm_old), len(norm_new)) < 4:
+            return None
+        if len(norm_old) != len(old_words) or len(norm_new) != len(new_words):
+            return None                                   # нормалізація змінила к-ть слів
+        sm = difflib.SequenceMatcher(None, norm_old, norm_new, autojunk=False)
+        blocks = sm.get_matching_blocks()
+        if max((b.size for b in blocks), default=0) < 2:
+            return None                                   # немає якоря ≥2 слів
+        # matched = sum(b.size for b in blocks)
+        # coverage = matched / min(len(norm_old), len(norm_new))
+        # if coverage < 0.75:
+        #     return None
+
+        # СТАЛО
+        matched = sum(b.size for b in blocks)
+        #A9-fuzzy: злип/розрив ТОГО САМОГО слова — це збіг, а не розбіжність
+        for _tg, _i1, _i2, _j1, _j2 in sm.get_opcodes():
+            if _tg == 'replace':
+                _co = ''.join(norm_old[_i1:_i2])
+                _cn = ''.join(norm_new[_j1:_j2])
+                if difflib.SequenceMatcher(None, _co, _cn, autojunk=False).ratio() >= 0.85:
+                    matched += max(_i2 - _i1, _j2 - _j1)
+        coverage = min(1.0, matched / min(len(norm_old), len(norm_new)))
+        if coverage < 0.75:
+            return None
+        
+        out = []
+        for tag, i1, i2, j1, j2 in sm.get_opcodes():
+            if tag == 'equal':
+                out.extend(new_words[j1:j2])
+            elif tag == 'delete':
+                out.extend(old_words[i1:i2])              # лише в буфері (чиста голова)
+            elif tag == 'insert':
+                out.extend(new_words[j1:j2])              # лише в новому (хвіст)
+            else:                                         # replace
+                _o, _n = old_words[i1:i2], new_words[j1:j2]
+                _co = ''.join(self.normalize_arabic_text(w) for w in _o)
+                _cn = ''.join(self.normalize_arabic_text(w) for w in _n)
+
+               # СТАЛО
+                _sim = difflib.SequenceMatcher(None, _co, _cn, autojunk=False).ratio()
+                # N5: два різні числа — довше (обрізана цифра), інакше новіше
+                _DG = "0123456789٠١٢٣٤٥٦٧٨٩"
+                if (len(_o) == len(_n) == 1
+                        and _co and _cn and _co != _cn
+                        and all(c in _DG for c in _co)
+                        and all(c in _DG for c in _cn)):
+                    _pick = _n if len(_cn) >= len(_co) else _o
+                    logger.info("🔢 N5: конфлікт чисел '%s' vs '%s' → '%s'",
+                                _co, _cn, ''.join(_pick))
+                    out.extend(_pick)
+                elif len(_o) == len(_n) == 1 and _sim >= 0.5:
+                    
+             #   if len(_o) == len(_n) == 1 and _sim >= 0.5:
+                    # 🆕 A9-prefix: обрізаний хвіст → повне слово (без частот)
+                    if len(_cn) > len(_co) and _cn.startswith(_co):
+                        out.extend(_n)
+                    elif len(_co) > len(_cn) and _co.startswith(_cn):
+                        out.extend(_o)
+                    else:
+                        _fo = self.word_freq.get(_co, 0)
+                        _fn = self.word_freq.get(_cn, 0)
+                        out.extend(_n if _fn > _fo else _o)   # тай → буфер
+
+                # elif _sim >= 0.6:                         # злипання/розщеплення одного слова
+                #     #out.extend(_o if len(_o) <= len(_n) else _n)
+
+                #     _fo = min(self.word_freq.get(w, 0) for w in norm_old[i1:i2])
+                #     _fn = min(self.word_freq.get(w, 0) for w in norm_new[j1:j2])
+                #     out.extend(_o if _fo >= _fn else _n)   # тай → буфер
+                # СТАЛО
+                elif _sim >= 0.6:                         # злип/розрив одного слова
+                    # 🆕 A9-unknown: частка НЕВІДОМИХ слів (min(freq) обнуляє бік)
+                    _so, _sn = norm_old[i1:i2], norm_new[j1:j2]
+                    _uo = sum(1 for w in _so if self.word_freq.get(w, 0) == 0) / len(_so)
+                    _un = sum(1 for w in _sn if self.word_freq.get(w, 0) == 0) / len(_sn)
+                    out.extend(_o if _uo <= _un else _n)   # менше невідомих → ціліше
+                else:                                     # різний контент
+                    out.extend(_o if len(_o) >= len(_n) else _n)
+        if len(out) > max(len(old_words), len(new_words)) + 3:
+            return None
+        return ' '.join(out), coverage, matched
 
 
     def _char_tail_head_ratio(
@@ -170,94 +259,75 @@ class TickerAssembler:
                                  k, sm.ratio(), covered_b)
                     return k, covered_b
         return 0, 0
-    
+
+
+    def _word_similarity(self, a: str, b: str) -> float:
+        """Обчислює схожість двох слів (винесено для оптимізації)."""
+        if a == b: 
+            return 1.0
+        if min(len(a), len(b)) < 3: 
+            return 0.0
+        if abs(len(a) - len(b)) > 2:
+            if min(len(a), len(b)) >= 3 and (a.startswith(b) or b.startswith(a)):
+                return 0.85
+            return 0.0
+        return difflib.SequenceMatcher(None, a, b, autojunk=False).ratio()
+
+    def _find_word_overlap(self, left_words: list, right_words: list) -> int:
+        max_size = min(len(left_words), len(right_words), 15)
+        for size in range(max_size, 0, -1):
+            left_part = left_words[-size:]
+            right_part = right_words[:size]
+            scores = [self._word_similarity(a, b) for a, b in zip(left_part, right_part)]
+            exact = sum(a == b for a, b in zip(left_part, right_part))
+            if exact == size: return size
+            
+            # fuzzy_match = (size >= 2 and exact >= 1 and 
+            #             sum(scores) / size >= 0.65 and 
+            #             sum(1 for s in scores if s >= 0.60) >= (size - 1) and 
+            #             min(scores) >= 0.50)
+                        # 🆕 seam-tail: останнє слово лівого буфера може бути обрізком (ج→جرف)
+            _seam_ok = (len(left_part[-1]) <= 2
+                        and right_part[-1].startswith(left_part[-1])
+                        and len(right_part[-1]) > len(left_part[-1]))
+            _core = scores[:-1] if _seam_ok else scores
+            fuzzy_match = (size >= 2 and exact >= 1 and
+                        sum(scores) / size >= 0.65 and
+                        sum(1 for s in scores if s >= 0.60) >= (size - 1) and
+                        (min(_core) >= 0.50 if _core else True))
+            if fuzzy_match: return size
+        return 0
 
     def calculate_overlap(
         self, text1: str, text2: str
     ) -> Tuple[float, str, int]:
-        """
-        Знаходить перекриття між двома OCR-фрагментами на рівні слів.
-
-        Повертає:
-            (overlap_score, overlap_type, overlap_words)
-
-        overlap_type:
-            suffix_prefix     — кінець text1 збігається з початком text2
-            prefix_suffix     — кінець text2 збігається з початком text1
-            text1_in_text2    — text1 повністю міститься в text2
-            text2_in_text1    — text2 повністю міститься в text1
-            none              — надійного збігу не знайдено
-        """
         norm1 = self.normalize_arabic_text(text1).split()
         norm2 = self.normalize_arabic_text(text2).split()
 
         if not norm1 or not norm2:
             return 0.0, "none", 0
 
+        # 1. Повне входження одного фрагмента в інший
         def find_subsequence(short, long):
-            """Повертає позицію входження або -1."""
-            if len(short) > len(long):
-                return -1
-
+            if len(short) > len(long): return -1
             for i in range(len(long) - len(short) + 1):
-                if long[i:i + len(short)] == short:
-                    return i
-
+                if long[i:i + len(short)] == short: return i
             return -1
 
-        # Повне входження одного фрагмента в інший.
-        if len(norm1) <= len(norm2):
-            if find_subsequence(norm1, norm2) >= 0:
-                return len(norm1) / len(norm2), "text1_in_text2", len(norm1)
+        if len(norm1) <= len(norm2) and find_subsequence(norm1, norm2) >= 0:
+            return len(norm1) / len(norm2), "text1_in_text2", len(norm1)
+        if len(norm2) <= len(norm1) and find_subsequence(norm2, norm1) >= 0:
+            return len(norm2) / len(norm1), "text2_in_text1", len(norm2)
 
-        if len(norm2) <= len(norm1):
-            if find_subsequence(norm2, norm1) >= 0:
-                return len(norm2) / len(norm1), "text2_in_text1", len(norm2)
-
-        # def word_similarity(a, b):
-        #     if a == b:
-        #         return 1.0
-        #     if min(len(a), len(b)) < 3:
-        #         return 0.0
-        #     if abs(len(a) - len(b)) > 2:
-        #         if min(len(a), len(b)) >= 3 and (a.startswith(b) or b.startswith(a)):
-        #             return 0.85            # 🆕 А6 у merge
-        #         return 0.0
-        #     return difflib.SequenceMatcher(None, a, b, autojunk=False).ratio()
-
-        def word_similarity(a, b):
-            if a == b:
-                return 1.0
-
-            if min(len(a), len(b)) < 3:
-                return 0.0
-
-            if abs(len(a) - len(b)) > 2:
-                # 🆕 A6: обрізане слово = префікс повного (الف → الفدرالية)
-                if min(len(a), len(b)) >= 3 and (a.startswith(b) or b.startswith(a)):
-                    return 0.85
-                return 0.0
-
-            return difflib.SequenceMatcher(
-                None, a, b, autojunk=False
-            ).ratio()
-
+        # 2. Пошук перетину на стику (суфікс + префікс)
         def find_boundary_overlap(left, right):
-            """
-            Порівнює суфікс left із префіксом right.
-            Повертає кількість спільних слів або 0.
-            """
             max_size = min(len(left), len(right), 15)
-
             for size in range(max_size, 0, -1):
                 a_words = left[-size:]
                 b_words = right[:size]
-
-                scores = [
-                    word_similarity(a, b)
-                    for a, b in zip(a_words, b_words)
-                ]
-
+                
+                # Використовуємо метод класу _word_similarity
+                scores = [self._word_similarity(a, b) for a, b in zip(a_words, b_words)]
                 exact = sum(a == b for a, b in zip(a_words, b_words))
 
                 if exact == size:
@@ -268,75 +338,56 @@ class TickerAssembler:
                     and exact >= 1
                     and sum(scores) / size >= 0.65
                     and sum(1 for s in scores if s >= 0.60) >= (size - 1)
-                    and min(scores) >= 0.50  # 🆕 ЗАКРИТТЯ ЛАЗІВКИ
+                    and min(scores) >= 0.50  # 🆕 Закриття лазівки
                 )
-
                 if fuzzy_match:
                     return size
-
             return 0
 
-        # Основний напрямок: кінець text1 -> початок text2.
-        overlap = find_boundary_overlap(norm1, norm2)
+        # Основний напрямок: кінець text1 -> початок text2
+        overlap = self._find_word_overlap(norm1, norm2)
         overlap_type = "suffix_prefix"
 
-        # Перевіряємо протилежний напрямок, якщо збігу немає.
+        # Перевіряємо протилежний напрямок, якщо збігу немає
         if overlap == 0:
-            overlap = find_boundary_overlap(norm2, norm1)
+            overlap = self._find_word_overlap(norm2, norm1)
             overlap_type = "prefix_suffix"
 
-        # ==========================================================
-        # 🆕 ОНОВЛЕНИЙ БЛОК (А6v3): Останній шанс перед відмовою
-        # ==========================================================
+        # 3. 🆕 Останній шанс перед відмовою (Шви та Символьний рівень)
         if overlap == 0:
-            # А6v2: ПЕРШИЙ пріоритет — шовні слова (найкраще ловить розщеплені/склеєні слова)
             k, _cov = self._seam_word_overlap(norm1, norm2)
-            if k:
-                return 0.20, "suffix_prefix", k
-
+            if k: return 0.20, "suffix_prefix", k
+            
             k, _cov = self._seam_word_overlap(norm2, norm1)
-            if k:
-                return 0.20, "prefix_suffix", k
+            if k: return 0.20, "prefix_suffix", k
 
-            # 🆕 А8: символьний рівень — другий останній шанс
             r, b_end = self._char_tail_head_ratio(norm1, norm2)
-            if r >= 0.75:
-                return 0.20, "suffix_prefix", max(1, b_end // 6)
+            if r >= 0.75: return 0.20, "suffix_prefix", max(1, b_end // 6)
 
             r, b_end = self._char_tail_head_ratio(norm2, norm1)
-            if r >= 0.75:
-                return 0.20, "prefix_suffix", max(1, b_end // 6)
+            if r >= 0.75: return 0.20, "prefix_suffix", max(1, b_end // 6)
+
+             #A9: серединне перекриття зі зсувом (одне речення, зламана голова/хвіст)
+            _u = self._aligned_union(text1.split(), text2.split(), norm1, norm2)
+            if _u:
+                return _u[1], "aligned_union", _u[2]
 
             return 0.0, "none", 0
 
-
-
-        # Нормалізація до ДОВЖИНИ КОРОТШОГО тексту. 
+        # Нормалізація до ДОВЖИНИ КОРОТШОГО тексту
         score = overlap / min(len(norm1), len(norm2)) if min(len(norm1), len(norm2)) > 0 else 0.0
         return score, overlap_type, overlap
-
 
     def merge_fragments(
         self,
         accumulated_text: str,
         new_frag: TickerFragment,
-    ) -> str:
-        """
-        Об'єднує OCR-фрагменти на рівні слів.
-
-        - Зберігає оригінальне написання слів.
-        - Прибирає підтверджене перекриття.
-        - Підтримує точні та обережні нечіткі збіги.
-        - Якщо збігу немає, зберігає обидва фрагменти.
-        - Не визначає межі новин.
-        """
+    ) -> Optional[str]:
         old_text = accumulated_text.strip()
         new_text = new_frag.text.strip()
 
-        if not old_text:
-            return new_text
-        if not new_text:
-            return old_text
+        if not old_text: return new_text
+        if not new_text: return old_text
 
         old_words = old_text.split()
         new_words = new_text.split()
@@ -348,158 +399,106 @@ class TickerAssembler:
             return f"{old_text} {new_text}".strip()
 
         def contains_sequence(short, long):
-            if len(short) > len(long):
-                return False
+            if len(short) > len(long): return False
+            return any(long[i:i + len(short)] == short for i in range(len(long) - len(short) + 1))
 
-            return any(
-                long[i:i + len(short)] == short
-                for i in range(len(long) - len(short) + 1)
-            )
+        if len(norm_new) <= len(norm_old) and contains_sequence(norm_new, norm_old):
+            return old_text
+        if len(norm_old) <= len(norm_new) and contains_sequence(norm_old, norm_new):
+            return new_text
 
-        # 1. Новий фрагмент уже повністю є в накопиченому.
-        if len(norm_new) <= len(norm_old):
-            if contains_sequence(norm_new, norm_old):
-                return old_text
+          # A9-first: вирівнювання з insert/delete ПЕРЕД позиційним zip,
+        # бо zip зрізає вставлені слова (لا, числа) через new_words[overlap:]
+        _u = self._aligned_union(old_words, new_words, norm_old, norm_new)
+        if _u:
+            logger.info("🔗 A9: coverage=%.2f matched=%d, %d→%d слів",
+                        _u[1], _u[2], len(old_words), len(_u[0].split()))
+            return _u[0]
 
-        # 2. Новий фрагмент містить увесь накопичений текст.
-        if len(norm_old) <= len(norm_new):
-            if contains_sequence(norm_old, norm_new):
-                return new_text
-
-        def word_similarity(a, b):
-            if a == b:
-                return 1.0
-
-            #ЗМІНЕНО з < 4 на < 3, щоб дозволити 3-літерні арабські корені
-            if min(len(a), len(b)) < 3:
-                return 0.0
-
-
-            if abs(len(a) - len(b)) > 2:
-                # 🆕 A6: обрізане слово = префікс повного (السو → السوداني)
-                if min(len(a), len(b)) >= 3 and (a.startswith(b) or b.startswith(a)):
-                    return 0.85
-                return 0.0
-
-            return difflib.SequenceMatcher(
-                None, a, b, autojunk=False
-            ).ratio()
-
-        def find_overlap(left, right):
-            """
-            Зіставляє суфікс left із префіксом right.
-            Повертає кількість підтверджених спільних слів.
-            """
-            max_size = min(len(left), len(right), 15)
-
-            for size in range(max_size, 0, -1):
-                left_part = left[-size:]
-                right_part = right[:size]
-
-                scores = [
-                    word_similarity(a, b)
-                    for a, b in zip(left_part, right_part)
-                ]
-
-                exact = sum(
-                    a == b for a, b in zip(left_part, right_part)
-                )
-
-                # Усі слова збігаються точно.
-                if exact == size:
-                    return size
-
-                fuzzy_match = (
-                    size >= 2
-                    and exact >= 1
-                    and sum(scores) / size >= 0.65  # 🆕 Синхронізовано з calculate_overlap
-                    and sum(1 for s in scores if s >= 0.60) >= (size - 1)
-                    and min(scores) >= 0.50  # 🆕 ЗАКРИТТЯ ЛАЗІВКИ
-                )
-
-                if fuzzy_match:
-                    return size
-
-            return 0
-        # 3. Основний напрямок: кінець старого → початок нового (+A5 дорощування)
-        overlap = find_overlap(norm_old, norm_new)
+        # 🆕 ВИКОРИСТОВУЄМО ВАШ НОВИЙ МЕТОД КЛАСУ
+        overlap = self._find_word_overlap(norm_old, norm_new)
 
         if overlap:                                          
-            _ot, _nt = old_words[-1], new_words[overlap - 1]   
-            if len(_nt) > len(_ot) and _nt.startswith(_ot):    
-                old_text = ' '.join(old_words[:-1] + [_nt])    
+            # _ot, _nt = old_words[-1], new_words[overlap - 1]   
+            # if len(_nt) > len(_ot) and _nt.startswith(_ot):    
+            #     old_text = ' '.join(old_words[:-1] + [_nt])
+
+            _ot, _nt = old_words[-1], new_words[overlap - 1]
+            _otn = self.normalize_arabic_text(_ot)
+            _ntn = self.normalize_arabic_text(_nt)
+            if len(_otn) >= 2 and len(_ntn) > len(_otn) and _ntn.startswith(_otn):
+                old_text = ' '.join(old_words[:-1] + [_nt])
+                
                 
             remaining_words = new_words[overlap:]
-
-            if not remaining_words:
-                return old_text
-
+            if not remaining_words: return old_text
             return f"{old_text} {' '.join(remaining_words)}".strip()
 
-        # 4. Зворотний напрямок:
-        # кінець нового фрагмента -> початок старого.
-        overlap = find_overlap(norm_new, norm_old)
-
+        # Зворотний напрямок
+        overlap = self._find_word_overlap(norm_new, norm_old)
         if overlap:
-            # Новий фрагмент містить текст, що йде перед старим.
             preceding_words = new_words[:-overlap]
-
-            if not preceding_words:
-                return old_text
-
+            if not preceding_words: return old_text
             return f"{' '.join(preceding_words)} {old_text}".strip()
 
-        # ==========================================================
-        # 4.4 А6v3: шовні слова. Ріжемо по покриттю solid-блоків (size>=2),
-        # інакше асиметрія (2 старих слова ↔ 1 нове) викидає зайве слово.
-        # ==========================================================
+        # А6v3: шовні слова
         k, covered_b = self._seam_word_overlap(norm_old, norm_new)
         if k:
             drop_words, pos = 0, 0
-            for w in new_words:
-                if pos >= covered_b:
-                    break
-                pos += len(w) + 1
+            for w in norm_new:
+                if pos >= covered_b: break
+                pos += len(w)
                 drop_words += 1
-
             remaining_words = new_words[drop_words:]
-            if not remaining_words:
-                return old_text
+            if not remaining_words: return old_text
             return f"{old_text} {' '.join(remaining_words)}".strip()
 
-
-        # ==========================================================
-        # 4.5 А8: Символьний рівень — ріж голову нового по символьному покриттю
-        # ==========================================================
+        # А8: Символьний рівень
         r, covered = self._char_tail_head_ratio(norm_old, norm_new)
-        if r >= 0.75:  # 🆕 ЗМІНЕНО: поріг знижено з 0.80 до 0.75 для кращого збігу
-            drop_words, used = 0, 0
-            for w in new_words:
-                if used >= covered:
-                    break
-                used += len(w) + 1
-                drop_words += 1
 
+        if r >= 0.75:
+            drop_words, used = 0, 0
+            for w in norm_new:                      # 6b: нормалізовані слова
+                if used >= covered: break
+                used += len(w) + 1                  # А8 head_s з пробілами → +1 лишається
+                drop_words += 1
+            # 9: дорощуємо обрізаний хвіст буфера повним словом зі шва
+            #if drop_words > 0 and len(old_words[-1]) <= 3:
+            # if (drop_words > 0 and len(old_words[-1]) <= 3 and len(norm_new) == len(new_words)):
+            #     _cand = new_words[drop_words - 1]
+            #     if _cand.startswith(old_words[-1]) and len(_cand) > len(old_words[-1]):
+            #         old_text = ' '.join(old_words[:-1] + [_cand])
+            #         logger.info("А8-upgrade: '%s' → '%s'", old_words[-1], _cand)
+
+            if drop_words > 0 and len(norm_new) == len(new_words):
+                _otn = self.normalize_arabic_text(old_words[-1])
+                if len(_otn) >= 2:
+                    for _idx in (drop_words - 1, drop_words):   # останній дропнутий + перший збережений
+                        if _idx >= len(new_words): break
+                        _cand = new_words[_idx]
+                        _cn = self.normalize_arabic_text(_cand)
+                        if len(_cn) > len(_otn) and _cn.startswith(_otn):
+                            old_text = ' '.join(old_words[:-1] + [_cand])
+                            if _idx == drop_words:              # дорощений хвіст = перший збережений
+                                drop_words += 1
+                            logger.info("А8-upgrade: '%s' → '%s'", old_words[-1], _cand)
+                            break
             remaining_words = new_words[drop_words:]
-            if not remaining_words:
-                return old_text
+            if not remaining_words: return old_text
             return f"{old_text} {' '.join(remaining_words)}".strip()
 
-        # ==========================================================
-        # 5. Немає підтвердженого перекриття (overlap == 0).
-        # КРИТИЧНО: не роздуваємо текст, якщо старого вже достатньо багато.
-        # ==========================================================
-        if len(old_text) > 50:
-            # Якщо старий текст вже довгий, а новий фрагмент не перекривається,
-            # найімовірніше, це або нова думка, або OCR читає те саме з помилками.
-            # Безпечніше повернути НОВИЙ текст, ніж створювати ланцюжок дублікатів.
-            logger.debug(
-                f"⚠️ Розрив ланцюжка: overlap=0, old_len={len(old_text)}. "
-                f"Повертаємо новий текст замість додавання."
-            )
-            return new_text
-        return f"{old_text} {new_text}".strip()
+        # _u = self._aligned_union(old_words, new_words, norm_old, norm_new)
+        # if _u:
+        #     logger.info("🔗 A9: coverage=%.2f matched=%d, %d→%d слів",
+        #                 _u[1], _u[2], len(old_words), len(_u[0].split()))
+        #     return _u[0]
 
+        # Розрив ланцюжка
+        if len(norm_old) < 3 or len(old_text) > 50:
+            logger.debug(f"Розрив ланцюжка: overlap=0, old_len={len(old_text)}.")
+            return None
+            
+        return f"{old_text} {new_text}".strip()
 
     
 
@@ -507,7 +506,6 @@ class TickerAssembler:
     def add_fragment(self, fragment: TickerFragment) -> tuple[bool, str]:
         
         self.stats["total_fragments_received"] += 1
-
         # Очищаємо текст фрагмента.
         new_text = fragment.text.strip()
 
@@ -536,9 +534,12 @@ class TickerAssembler:
                  # Ініціалізуємо геометрію з першого фрагмента
                 x_min=fragment.x_min,
                 x_max=fragment.x_max,
+                awaiting_continuation=getattr(
+                fragment, "left_incomplete", False
+    ),
             )
 
-            self.stats["merges_performed"] += 1
+            #self.stats["merges_performed"] += 1
 
             logger.debug(
                 "Створено нове повідомлення: frame=%s chars=%d",
@@ -555,11 +556,59 @@ class TickerAssembler:
             _ov, _typ, _w = self.calculate_overlap(current_text, new_text)
             _short = min(len(self.normalize_arabic_text(current_text).split()),
                          len(self.normalize_arabic_text(new_text).split()))
+            # _same = (_typ in ("text1_in_text2", "text2_in_text1")
+            #          or _w >= max(3, int(0.6 * _short)))
+
+            # _nn = len(self.normalize_arabic_text(new_text).split())
+            # _seam_cont = (_typ == "suffix_prefix" and _w >= 2 and _nn > _w + 1)
+            # _same = (_typ in ("text1_in_text2", "text2_in_text1")
+            #          or _seam_cont
+            #          or _w >= max(3, int(0.6 * _short)))
+
+
+            # СТАЛО
+            _nn = len(self.normalize_arabic_text(new_text).split())
+            # 🆕 A1b-tight: відкриваємо межу лише коли хвіст буфера СПРАВДІ обрізаний,
+            # тобто seam-upgrade у merge_fragments точно спрацює
+            _seam_cont = False
+            if _typ == "suffix_prefix" and _w >= 2 and _nn > _w + 1:
+                _so = self.normalize_arabic_text(current_text).split()
+                _sn = self.normalize_arabic_text(new_text).split()
+                if _w <= len(_so) and _w <= len(_sn):
+                    _a, _b = _so[-1], _sn[_w - 1]
+                    _seam_cont = (len(_a) >= 2 and len(_b) > len(_a)
+                                  and _b.startswith(_a))
             _same = (_typ in ("text1_in_text2", "text2_in_text1")
+                     or _seam_cont
                      or _w >= max(3, int(0.6 * _short)))
+            
             if _same:
-                logger.info("🔗 A1: межу проігноровано — це продовження тієї ж новини "
-                            "(ov=%.2f type=%s words=%d)", _ov, _typ, _w)
+                logger.info("A1: межу проігноровано — це продовження тієї ж новини "
+                            "(ov=%.2f type=%s words=%d) frag_x=[%s..%s] b=%s chars=%d→%d",
+                            _ov, _typ, _w,
+                            getattr(fragment, "x_min", None), getattr(fragment, "x_max", None),
+                            getattr(fragment, "boundaries", []),
+                            len(current_text), len(new_text))
+
+                merged = self.merge_fragments(current_text, fragment)
+                if merged is None:
+                    return False, "boundary"   # буфер цілий → сервіс зробить flush+retry
+                self.current_message.text = merged
+                self.current_message.fragments.append(fragment)
+                self.current_message.completed_at = fragment.timestamp
+                self.current_message.awaiting_continuation = getattr(fragment, "left_incomplete", False)
+                if fragment.x_min is not None and fragment.x_max is not None:
+                    self.current_message.x_min = fragment.x_min
+                    self.current_message.x_max = fragment.x_max
+                for b in fragment.boundaries:
+                    if b not in self.current_message.boundaries:
+                        self.current_message.boundaries.append(b)
+                        self.current_message.boundary_frames.append(fragment.frame_index)
+                self.current_message.ocr_confidence = (
+                    sum(f.confidence for f in self.current_message.fragments)
+                    / len(self.current_message.fragments))
+                self.stats["merges_performed"] += 1
+                return True, "merged_boundary_ignored"
             else:
                 edge_warning = ""
                 if getattr(fragment, "boundary_near_edge", False):
@@ -575,7 +624,7 @@ class TickerAssembler:
                 if getattr(fragment, "boundary_near_edge", False) and getattr(fragment, "boundary_position_ratio", 1.0) > 0.85:
                     if self.current_message:
                         self.current_message.completeness = "incomplete"
-
+                self.stats['rejected_reasons']["boundary"] += 1
                 return False, "boundary"
         
         # Нормалізація потрібна лише для порівняння.
@@ -641,6 +690,7 @@ class TickerAssembler:
                         "'%s...' + '%s...'", _char_ratio, current_text[:30], new_text[:30]
                     )
                     self.stats["dropped_low_overlap"] += 1
+                    self.stats['rejected_reasons']["no_logical_connection"] += 1
                     return False, "no_logical_connection"
                 logger.info(
                     f"🔗 ГЕОМЕТРИЧНЕ ЗЛИТТЯ: overlap={overlap:.2f}, але координати суміжні (дистанція < 200px). "
@@ -669,16 +719,28 @@ class TickerAssembler:
                 if _a7:
                     merged = ' '.join(_ow[:-1] + _nw)
                     logger.info("🔗 A7: дорощено обрізане '%s' → '%s'", _o, _n)
-                elif ratio <= 0.45:
-                    logger.info("🗑️ H1: відмова склейки (ratio=%.2f) — різна новина", ratio)
-                    logger.info(
-                                f"🚂 КОНВЕЄР: ВІДХИЛЕНО (fuzzy ratio={ratio:.2f}): "
-                                f"'{current_text[:30]}...' vs '{new_text[:30]}...'"
-                            )
-                    self.stats["dropped_low_overlap"] += 1
-                    return False, "no_logical_connection"
                 else:
-                    merged = new_text if len(new_words) >= len(prev_words) else current_text
+                    # спільна 2-слівна послідовність = реальна зачіпка продовження
+                    _shared = (set(zip(prev_words, prev_words[1:]))
+                               & set(zip(new_words, new_words[1:])))
+                    if ratio <= 0.45 and not _shared:
+                        logger.info(
+                            "🗑️ H1: відмова (ratio=%.2f, спільних біграмів=0) — різна новина: "
+                            "'%s...' vs '%s...'", ratio, current_text[:30], new_text[:30]
+                        )
+                        self.stats["dropped_low_overlap"] += 1
+                        self.stats['rejected_reasons']["no_logical_connection"] += 1
+                        return False, "no_logical_connection"
+
+                    # 🔧 ЖОДНОЇ заміни буфера: або реальне злиття, або відмова
+                    merged = self.merge_fragments(current_text, fragment)
+                    if merged is None:
+                        logger.info(
+                            "🧯 КОНВЕЄР: merge відмовив — буфер збережено, фрагмент піде на retry"
+                        )
+                        self.stats["dropped_low_overlap"] += 1
+                        self.stats['rejected_reasons']["no_logical_connection"] += 1
+                        return False, "no_logical_connection"
 
                 logger.info(
                     f"🚂 КОНВЕЄР: примусове продовження (fuzzy ratio={ratio:.2f}): "
@@ -688,6 +750,7 @@ class TickerAssembler:
                 self.current_message.fragments.append(fragment)
                 self.current_message.completed_at = fragment.timestamp
                 self.current_message.awaiting_continuation = getattr(fragment, "left_incomplete", False)
+                self.stats["merges_performed"] += 1
                 return True, "merged"
             else:
                 logger.warning(
@@ -695,6 +758,7 @@ class TickerAssembler:
                     f"Кінець старого: '[{prev_tail}]' | Початок нового: '[{new_head}]'"
                 )
                 self.stats["dropped_low_overlap"] += 1 
+                self.stats['rejected_reasons']["no_logical_connection"] += 1
                 return False, "no_logical_connection"
 
         # Далі йде ваш існуючий код:
@@ -769,6 +833,17 @@ class TickerAssembler:
             current_text,
             fragment,
         )
+
+          # 🆕 ПЕРЕВІРКА: чи повернув merge_fragments None (сигнал розриву ланцюжка)
+        # Це запобігає затиранню буфера короткими фрагментами без збігу.
+        if merged_text is None:
+            logger.info(
+                "🛑 merge_fragments повернув None: відмовляємо у злитті для збереження буфера."
+            )
+            self.stats["dropped_low_overlap"] += 1
+            self.stats['rejected_reasons']["no_logical_connection"] += 1
+            return False, "no_logical_connection"  # ✅ Сервіс зробить save_now() + retry
+
         # Якщо текст виріс понад 150 символів, а збігу так і не знайдено (overlap < 0.05),
         # це означає, що ми склеюємо різні новини. Примусово розриваємо ланцюжок.
         if len(merged_text) > 150 and overlap < 0.05:
@@ -776,6 +851,7 @@ class TickerAssembler:
                 f"⚠️ ПЕРЕПОВНЕННЯ БЕЗ ЗБІГУ: довжина={len(merged_text)}, overlap={overlap:.2f}. "
                 f"Примусовий розрив, щоб уникнути злипання новин."
             )
+            self.stats['rejected_reasons']["safety_valve"] += 1
             return False, "safety_valve"
 
         self.current_message.text = merged_text
@@ -821,6 +897,7 @@ class TickerAssembler:
         )
 
         return True, "merged"
+    
 
 
     
@@ -852,6 +929,8 @@ class TickerAssembler:
             self.completed_messages.append(self.current_message)
             if self.current_message.text:
                 self.recent_messages.append(self.current_message.text)
+                self.word_freq.update(self.normalize_arabic_text(
+                      self.current_message.text).split())          # 🆕
             self.stats['messages_emitted'] += 1
             logger.info(f"✅ Примусово завершено (reason={reason}): {self.current_message.text[:80]}...")
             self.current_message = None
@@ -860,9 +939,25 @@ class TickerAssembler:
         if current_time is None:
             current_time = datetime.now().timestamp()
         
-        time_since_last = current_time - self.current_message.completed_at
+        time_since_last = current_time - (self.current_message.completed_at or current_time)
         effective_timeout = timeout_seconds
+        if getattr(self.current_message, "awaiting_continuation", False):
+            effective_timeout *= 2.0
         
+        # if time_since_last > effective_timeout:
+        #     # А4: не затираємо incomplete/edge_truncation, виставлені upstream
+        #     if self.current_message.completeness != "incomplete":
+        #         self.current_message.completeness = "complete"
+        #     if self.current_message.completion_reason != "edge_truncation":
+        #         self.current_message.completion_reason = "timeout"
+        #     self.completed_messages.append(self.current_message)
+        #     self.recent_messages.append(self.current_message.text)  # пам'ятаємо для перевірки дублікатів
+        #     self.stats['messages_completed'] += 1
+        #     self.stats['messages_emitted'] += 1
+        #     logger.info(f"✅ Завершено (тиша {time_since_last:.1f}s, reason=timeout): {self.current_message.text[:80]}...")
+        #     self.current_message = None
+        #     return True
+
         if time_since_last > effective_timeout:
             # А4: не затираємо incomplete/edge_truncation, виставлені upstream
             if self.current_message.completeness != "incomplete":
@@ -870,7 +965,10 @@ class TickerAssembler:
             if self.current_message.completion_reason != "edge_truncation":
                 self.current_message.completion_reason = "timeout"
             self.completed_messages.append(self.current_message)
-            self.recent_messages.append(self.current_message.text)  # пам'ятаємо для перевірки дублікатів
+            if self.current_message.text:                                    # 🆕 гард
+                self.recent_messages.append(self.current_message.text)
+                self.word_freq.update(self.normalize_arabic_text(            # 🆕
+                    self.current_message.text).split())
             self.stats['messages_completed'] += 1
             self.stats['messages_emitted'] += 1
             logger.info(f"✅ Завершено (тиша {time_since_last:.1f}s, reason=timeout): {self.current_message.text[:80]}...")
@@ -888,20 +986,6 @@ class TickerAssembler:
         self.completed_messages.clear()
         return messages
     
-    # def get_statistics(self) -> Dict:
-    #     """Статистика роботи збирача."""
-    #     total_fragments = sum(len(m.fragments) for m in self.completed_messages)
-    #     avg_confidence = sum(m.ocr_confidence for m in self.completed_messages) / len(self.completed_messages) if self.completed_messages else 0
-        
-    #     # 🆕 ДОДАНО: Об'єднуємо базову статистику з нашою новою детальною діагностикою
-    #     return {
-    #         **self.stats,  # <-- Цей рядок додає всі нові лічильники (dropped, merges тощо)
-    #         "completed_messages": len(self.completed_messages),
-    #         "total_fragments_in_completed": total_fragments,
-    #         "avg_fragments_per_message": total_fragments / len(self.completed_messages) if self.completed_messages else 0,
-    #         "avg_ocr_confidence": round(avg_confidence, 3),
-    #         "current_message_fragments": len(self.current_message.fragments) if self.current_message else 0
-    #     }
 
     def get_statistics(self) -> Dict:
         """Статистика роботи збирача."""
@@ -926,3 +1010,4 @@ class TickerAssembler:
                 if self.current_message else 0
             ),
         }
+
