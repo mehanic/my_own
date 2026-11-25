@@ -135,7 +135,8 @@ class TickerService:
         self.stitch_dx_tolerance = self.profile.get('stitch_dx_tolerance', 15)
         self.stitch_dy_max_corr = self.profile.get('stitch_dy_max_corr', 12.0)
         self.stitch_dy_dead_zone = self.profile.get('stitch_dy_dead_zone', 0.3)
-        self.min_gap_width = self.profile.get('min_gap_width', 20)
+        self.min_gap_width = self.profile.get('min_gap_width', 50)
+        self.strong_vacuum_px = int(self.profile.get('strong_vacuum_px', 0))
         self.min_speed_px_sec = self.profile.get('min_speed_px_sec', 20.0) 
         self.sep_isolation_px = float(self.profile.get('sep_isolation_px', 20.0))
         self.sep_squares = bool(self.profile.get('sep_squares', False))
@@ -151,6 +152,12 @@ class TickerService:
         self.sep_dots = bool(self.profile.get('sep_dots', False))  # для •
 
         self.ticker_band = self.profile.get('ticker_band', None)   # 🆕 v6: пінінг смуги, якщо авто не влаштує
+
+        # HOLE-FIX: до-OCR пропущених смуг (0 = вимкнено)
+        self.hole_min_px = int(self.profile.get('hole_min_px', 0))
+        self.hole_max_px = int(self.profile.get('hole_max_px', 400))
+        self.hole_scale  = int(self.profile.get('hole_scale', 3))
+        self.hole_conf   = float(self.profile.get('hole_conf', 0.50))
                 
 
         logger.info(
@@ -217,6 +224,23 @@ class TickerService:
         self._seam_search_radius = float(self.profile.get('seam_search_radius', 300.0))
         self._seam_full_left_px = float(self.profile.get('seam_full_left_px', 600.0))
         self._seam_full_right_px = float(self.profile.get('seam_full_right_px', 800.0))
+
+        self.edge_detection_enabled      = bool(self.profile.get('edge_detection_enabled', True))
+        self.cross_pano_matching_enabled = bool(self.profile.get('cross_pano_matching_enabled', True))
+        self.edge_proximity_px           = float(self.profile.get('edge_proximity_px', 8.0))
+        self.seam_cross_tol_px           = float(self.profile.get('seam_cross_tol_px', 6.0))
+        # ── E2: контекст сусідів (_seam_ctx_prev_blocks) ──
+        self._seam_ctx_join_px           = float(self.profile.get('seam_ctx_join_px', 12.0))
+        self._seam_ctx_gap_px            = float(self.profile.get('seam_ctx_gap_px', 50.0))
+        self._seam_ctx_max_blocks        = int(self.profile.get('seam_ctx_max_blocks', 6))
+        self._seam_ctx_max_words         = int(self.profile.get('seam_ctx_max_words', 10))
+        self._seam_ctx_max_px            = float(self.profile.get('seam_ctx_max_px', 900.0))
+        # ── E2v2: full-sentence matching ──
+        self._seam_full_anchor_px        = float(self.profile.get('seam_full_anchor_px', 200.0))
+        self._seam_tail_grow_ltr         = int(self.profile.get('seam_tail_grow_ltr', 8))
+        self._seam_preview_words         = int(self.profile.get('seam_preview_words', 6))
+        self._seam_sep_gap_px            = float(self.profile.get('seam_sep_gap_px', 30.0))
+
 
         # ═══ TGT: Temporal Gap Tracking — підтримка меж у часі (телеметрія G1) ═══
         # значення — [count, last_seq]: лічильник + остання панорама з цим
@@ -2649,6 +2673,8 @@ class TickerService:
 
     def _match_pending_fragment(self, tail_w, candidates, dup_blocks):
 
+        # if len(tail_w) < 3 and tail_w not in self.NEGATION_TOKENS:
+        #    return None, "tail<3"
         if len(tail_w) < 3 and tail_w not in self.NEGATION_TOKENS:
            return None, "tail<3"
        
@@ -2662,9 +2688,14 @@ class TickerService:
                 added = w_c[len(tail_w):]
                 if 1 <= len(added) <= 8:      # L3b: «додавання» не ціле слово
                     best = self._better_hit(best, {
-                        "kind": "prefix", "ratio": 1.0, "k": 0,
-                        "tail": tail_w, "head": w_c, "added": added,
-                        "merged": w_c, "block": b,
+                        "kind": "prefix", 
+                        "ratio": 1.0, 
+                        "k": 0,
+                        "tail": tail_w, 
+                        "head": w_c, 
+                        "added": added,
+                        "merged": w_c, 
+                        "block": b,
                     })
                     continue
             # (b) overlap: кандидат починається з кінця tail (k>=2)
@@ -2706,6 +2737,14 @@ class TickerService:
                     w_c = self._candidate_head_word(b)
                     if len(w_c) < 2 or len(tail_w) + len(w_c) > 12:
                         continue   # L3c: надто коротке/довге слово
+                    # hit = {
+                    #     "kind": "continue", "ratio": 0.0, "k": 0,
+                    #     "tail": tail_w, "head": w_c, "added": w_c,
+                    #     "merged": tail_w + w_c, "block": b,
+                    #     "dup_text": str(db.get("text", "") or ""),
+                    #     "dup_last": dup_last, "dup_gap": round(gap, 1),
+                    # }
+
                     hit = {
                         "kind": "continue", "ratio": 0.0, "k": 0,
                         "tail": tail_w, "head": w_c, "added": w_c,
@@ -2713,8 +2752,8 @@ class TickerService:
                         "dup_text": str(db.get("text", "") or ""),
                         "dup_last": dup_last, "dup_gap": round(gap, 1),
                     }
-                    return hit    # перша (старіша) прилягаюча пара — у читанні
-        return best
+                    return hit, None     # перша (старіша) прилягаюча пара — у читанні
+        return best, None 
 
     # ══════════════════════════════════════════════════════════════════
     # 🆕 E2v2 · FULL-SENTENCE MATCHING: продовження шукається ЦІЛИМ РЕЧЕННЯМ
@@ -2790,9 +2829,8 @@ class TickerService:
         
         tail_w = self._fragment_tail_word(pf)
 
-    
         if len(tail_w) < 3 and tail_w not in self.NEGATION_TOKENS:
-             return None, "tail<3"
+            return None, "tail<3"
         
         # слова ЦІЛОГО речення: ctx_prev (старіші) + власний текст фрагмента
         s_words: List[str] = []
@@ -2897,13 +2935,6 @@ class TickerService:
             if abs(dx) <= getattr(self, "_seam_full_anchor_px", 200.0):
                 anchors.append(i)
 
-                
-            tail_like += 1
-            dx = sw["x"] - x_exp
-            if nearest_dx is None or abs(dx) < abs(nearest_dx):
-                nearest_dx = dx
-            if abs(dx) <= getattr(self, "_seam_full_anchor_px", 200.0):
-                anchors.append(i)
         if not anchors:
             return None, (
                 f"якорів немає (tail-подібних={tail_like}, "
@@ -3074,13 +3105,6 @@ class TickerService:
         }, None
 
     def _cross_panorama_match(self, raw_blocks, panorama, timestamp):
-        """E2 · ЕТАП 2: зіставлення буфера _pending_seam_fragments (клас B
-        ПОПЕРЕДНЬОЇ панорами) з блоками ПОТОЧНОЇ. ДІАГНОСТИЧНИЙ РЕЖИМ:
-        лише лог + _seam_match_log; текст не відновлюється, асамблер не
-        чіпається (перевірка якості збігу без ризику хибних слів).
-        Двоступенево: v1 (head/tail, патерни prefix/overlap/continue),
-        за промахом — v2 ЦІЛИМ реченням до кінця (геометричний якір
-        tail-слова + перевірка попередніх слів + прев'ю до сепаратора)."""
         if not getattr(self, "cross_pano_matching_enabled", True):
             return
         pending = list(getattr(self, "_pending_seam_fragments", None) or [])
@@ -3098,13 +3122,6 @@ class TickerService:
 
         w_ocr = int(panorama.shape[1])
         dup_start, zone_w = self._seam_head_candidates(panorama)
-        # L1 геометрія: смуга стику — по слову (±150px) навколо межі dup zone
-        # lo = max(0.0, dup_start - 150.0)
-        # candidates = [
-        #     b for b in raw_blocks
-        #     if not (float(b["x_max"]) < lo or float(b["x_min"]) > zone_w)
-        # ]
-
         search_radius = getattr(self, "_seam_search_radius", 300.0)  # ← 150→300
         lo = max(0.0, dup_start - search_radius)
         candidates = [
@@ -3130,9 +3147,19 @@ class TickerService:
 
         n_hit = 0
         remaining = []
+        
         for pf in pending:
             tail_w = self._fragment_tail_word(pf)
-            best = self._match_pending_fragment(tail_w, candidates, dup_blocks)
+            res = self._match_pending_fragment(tail_w, candidates, dup_blocks)
+            
+            # 🛡️ FIX: v1 може повертати dict, None або кортеж (None, 'tail<3')
+            # Зводимо обидва контракти до одного, інакше best["block"] → TypeError
+            if isinstance(res, tuple):
+                best = res[0] if res and isinstance(res[0], dict) else None
+                why_v1 = res[1] if len(res) > 1 else None
+            else:
+                best, why_v1 = res, None
+                
             if best is not None:
                 b = best["block"]
                 logger.info(
@@ -3150,9 +3177,9 @@ class TickerService:
                     "ts": float(timestamp),
                     "prev_pan": pf.get("panorama_id"),
                     "cur_pan": (self._last_panorama_meta or {}).get("panorama_id"),
-                    "fragment": pf["text"],
+                    "fragment": pf["text"], 
                     "tail": best["tail"],
-                    "head_block": str(b.get("text", "")),
+                    "head_block": str(b.get("text", "")), 
                     "head": best["head"],
                     "merged": best["merged"],
                     "kind": best["kind"],
@@ -3162,25 +3189,24 @@ class TickerService:
                     "dup_gap": best.get("dup_gap"),
                     "edge": pf.get("edge"),
                     "b_reason": pf.get("b_reason"),
-                    "conf_new": float(b.get("score", 0.0)),
+                    "conf_new": float(b.get("score", 0.0)), 
                     "mode": "diagnostic",
                 })
                 n_hit += 1
-                continue
+                continue  # ← Завдяки continue блок else не потрібен
+
             # 🆕 E2v2: v1 (head/tail) промахнувся — пробуємо ЦІЛИМ реченням
-            full, why = self._match_pending_fragment_full(
-                pf, raw_blocks, dup_start, w_ocr)
+            full, why = self._match_pending_fragment_full(pf, raw_blocks, dup_start, w_ocr)
+            
             if full is None:
-                # немає збігу → фрагмент залишається окремим (план етапу 2);
-                # лишаємо в буфері ДО спроби наступної панорами з контентом
                 remaining.append(pf)
                 logger.info(
                     "⬜ CROSS-PANO: панорама %s: фрагмент %r (tail=%r) без "
-                    "продовження (кандидатів: %d, dup: %d; full: %s)",
-                    cur_pan, pf["text"], tail_w, len(candidates), len(dup_blocks),
-                    why or "—",
+                    "продовження (v1: %s | full: %s)",
+                    cur_pan, pf["text"], tail_w, why_v1 or "—", why or "—",
                 )
                 continue
+
             fb = full["head_block"]
             n_exact = sum(1 for _, st in full["word_diffs"] if st == "exact")
             n_lev1 = sum(1 for _, st in full["word_diffs"] if st == "lev1")
@@ -3236,8 +3262,18 @@ class TickerService:
         # буфер одразу (повторний матч на 3-й панорамі — хибний); unmatched
         # чекають наступної панорами з контентом. При вдалому detect нижче
         # буфер усе одно буде замінено класами B цієї панорами.
+        # if n_hit:
+        #     self._pending_seam_fragments = remaining
+        #     logger.info(
+        #         "⬜ CROSS-PANO SUMMARY: панорама %s: збігів=%d з %d фрагментів",
+        #         cur_pan, n_hit, len(pending),
+        #     )
+
+                # E2: знайдене продовження «використано» — matched фрагменти покидають
+        # буфер одразу; unmatched чекають наступної панорами з контентом.
+        self._pending_seam_fragments = remaining
+        
         if n_hit:
-            self._pending_seam_fragments = remaining
             logger.info(
                 "⬜ CROSS-PANO SUMMARY: панорама %s: збігів=%d з %d фрагментів",
                 cur_pan, n_hit, len(pending),
@@ -3776,6 +3812,63 @@ class TickerService:
             return True
         return False
 
+    def _recover_ocr_holes(self, raw_blocks, enhanced, gaps):
+        """HOLE-FIX: проміжок ≥hole_min_px БЕЗ розділювача = OCR пропустив
+        текст (чорнило є, TSM вакууму не знайшов). До-OCR смуги ×3."""
+        out = []
+        hmin = int(getattr(self, 'hole_min_px', 0))
+        if hmin <= 0 or len(raw_blocks) < 2 or enhanced is None:
+            return out
+        hmax  = int(getattr(self, 'hole_max_px', 400))
+        scale = max(2, int(getattr(self, 'hole_scale', 3)))
+        cmin  = float(getattr(self, 'hole_conf', 0.50))
+        pad = 6
+        holes = []
+        for i in range(1, len(raw_blocks)):
+            if self.is_rtl:
+                x0, x1 = raw_blocks[i]['x_max'], raw_blocks[i - 1]['x_min']
+            else:
+                x0, x1 = raw_blocks[i - 1]['x_max'], raw_blocks[i]['x_min']
+            if not (hmin <= x1 - x0 <= hmax):
+                continue
+            cx = (x0 + x1) / 2.0
+            if any(gs - 4 <= cx <= ge + 4 for gs, ge in gaps):
+                continue                      # справжній розділювач — не чіпаємо
+            holes.append((int(x0), int(x1)))
+        for x0, x1 in holes:
+            a, b = max(0, x0 - pad), min(enhanced.shape[1], x1 + pad)
+            if b - a < 20:
+                continue
+            big = cv2.resize(enhanced[:, a:b], None, fx=scale, fy=scale,
+                             interpolation=cv2.INTER_CUBIC)
+            try:
+                res = self.ocr.predict(big)
+            except Exception:
+                continue
+            for pg in res:
+                tx, sc = pg.get('rec_texts', []), pg.get('rec_scores', [])
+                bx = pg.get('rec_polys', None)
+                if bx is None or len(bx) == 0:
+                    bx = pg.get('dt_boxes', [])
+                for k, t in enumerate(tx):
+                    t = t.strip()
+                    s = float(sc[k]) if k < len(sc) else 0.0
+                    if s < cmin or len(t) < 2 or k >= len(bx):
+                        continue
+                    box = np.asarray(bx[k], dtype=np.float32).reshape(-1, 2)
+                    box[:, 0] = box[:, 0] / scale + a
+                    box[:, 1] = box[:, 1] / scale 
+                    xs = box[:, 0]
+                    cxw = (float(xs.min()) + float(xs.max())) / 2.0
+                    if not (x0 - 2 <= cxw <= x1 + 2):
+                        continue              # текст сусіда з padding — не беремо
+                    t = re.sub(r'[٠-٩]', lambda m: str(ord(m.group()) - ord('٠')), t)
+                    out.append({"x_min": float(xs.min()), "x_max": float(xs.max()),
+                                "text": t, "score": s, "box": box,
+                                "hole_recovered": True})
+                    logger.info("🕳️ HOLE-FIX [%d..%d]: '%s' conf=%.2f", x0, x1, t, s)
+        return out
+
     def _inner_gaps(self, x0: float, x1: float, gaps: List[tuple]) -> List[tuple]:
         """✅ FIX: тільки строго внутрішні gap'и + злиття перекриттів."""
         inner = sorted(
@@ -4280,13 +4373,13 @@ class TickerService:
 
             final_score -= grammar_penalty
             
-            # РЯТУВАЛЬНИЙ БОНУС: вузька чиста крапка-маркер (•) без бічних пробілів
-            if g <= 15 and vacuum_ratio >= 0.9 and vacuum_run_w <= 15:
-                final_score = max(final_score, 70)
+            # # РЯТУВАЛЬНИЙ БОНУС: вузька чиста крапка-маркер (•) без бічних пробілів
+            # if g <= 15 and vacuum_ratio >= 0.9 and vacuum_run_w <= 15:
+            #     final_score = max(final_score, 70)
 
             # Визначення статусу межі на основі ПОВНОЇ фінальної оцінки
-
-            if gap_width >= 60 or (gap_width >= 35 and has_dot):
+            _v65_thr = max(60, getattr(self, 'strong_vacuum_px', 0))
+            if (gap_width >= _v65_thr and vacuum_ratio > 0.0) or (gap_width >= 35 and has_dot):
                 decision = "STRONG_BOUNDARY"
             elif final_score >= 80:
                 decision = "STRONG_BOUNDARY"
@@ -4768,14 +4861,6 @@ class TickerService:
              # EDGE WORD DETECTION — лише спостереження
             self._detect_edge_words(raw_blocks, panorama, timestamp)
 
-            # gaps, profile = self._detect_sentence_gaps(panorama) працює без математики aljazeera
-            # if gaps:
-            #     logger.info(f"✅ Знайдено {len(gaps)} пробілів між реченнями")
-
-            # # УНІФІКАЦІЯ: використовуємо ТІ САМІ gaps для сегментації,
-            # # що й для візуалізації ++. Більше немає окремого vacuum_runs!
-            # vacuum_runs = gaps
-
             #  Використовуємо TSM, якщо він доступний
             if getattr(self, 'tsm_mapper', None):
                 gaps, gap_kinds = self._run_tsm_analysis(panorama)
@@ -4786,16 +4871,46 @@ class TickerService:
 
             if gaps:
                 logger.info(f"✅ Знайдено {len(gaps)} пробілів між реченнями (dot={gap_kinds.count('dot')}, vacuum={gap_kinds.count('vacuum')})")
-            
+
+                        # V65: вузькі вакууми — міжслівні проміжки на швах, не розділювачі.
+            # al_hadath: справжні 72-98px, хибні 50-52px. Фільтр ДО PRE-SPLIT!
+            _strong_px = int(getattr(self, 'strong_vacuum_px', 0))
+            if gaps and _strong_px > self.min_gap_width:
+                _kept, _kinds, _suppressed = [], [], []
+                for _g, _k in zip(gaps, gap_kinds):
+                    if _k == 'vacuum' and (_g[1] - _g[0]) < _strong_px:
+                        _suppressed.append(_g)
+                        continue
+                    _kept.append(_g)
+                    _kinds.append(_k)
+                if _suppressed:
+                    logger.info('V65: відсіяно %d вузьких вакуумів (<%dpx): %s',
+                                len(_suppressed), _strong_px, _suppressed)
+                    gaps, gap_kinds = _kept, _kinds
+
             # УНІФІКАЦІЯ: використовуємо ТІ САМІ gaps для сегментації
             vacuum_runs = gaps
-
-            # gaps, profile, gap_kinds = self._detect_sentence_gaps(panorama)
-            # if gaps:
-            #     logger.info(f"✅ Знайдено {len(gaps)} пробілів між реченнями (dot={gap_kinds.count('dot')}, vacuum={gap_kinds.count('vacuum')})")
-            #     # УНІФІКАЦІЯ: використовуємо ТІ САМІ gaps для сегментації,
-            #     # що й для візуалізації ++. Більше немає окремого vacuum_runs!
-            #     vacuum_runs = gaps
+                        # HOLE-FIX: до-OCR пропущених смуг ДО сегментації
+            # HOLE-FIX: до-OCR пропущених смуг ДО сегментації
+            _hb = self._recover_ocr_holes(raw_blocks, enhanced, gaps)
+            if _hb:
+                # HOLE-ABSORB: обрізок сусіда, повністю вкритий відновленим блоком
+                _keep = []
+                for _ob in raw_blocks:
+                    _drop = False
+                    for _nb in _hb:
+                        _t  = self._normalize_text(_ob['text'])
+                        _nt = self._normalize_text(_nb['text'])
+                        if (_nb['x_min'] - 2 <= _ob['x_min']
+                                and _ob['x_max'] <= _nb['x_max'] + 2
+                                and len(_t) < len(_nt)
+                                and (_nt.startswith(_t) or _nt.endswith(_t))):
+                            logger.info("🕳️ ABSORB: '%s' → '%s'", _ob['text'], _nb['text'])
+                            _drop = True
+                            break
+                    if not _drop:
+                        _keep.append(_ob)
+                raw_blocks = self._sort_blocks_by_direction(_keep + _hb)
 
             # 🆕 PRE-SPLIT v2: ріжемо КОЖЕН блок, всередині якого є розділювач.
             # Виправляє випадки, коли OCR повертає 2+ блоки, але один із них —
@@ -4872,11 +4987,6 @@ class TickerService:
                     else:
                         left_block  = raw_blocks[i - 1]   # фізично лівий
                         right_block = raw_blocks[i]       # фізично правий
-
-                    # спільна геометрія проміжку — однакова для RTL і LTR
-                    gap_left  = left_block["x_max"]
-                    gap_right = right_block["x_min"]
-                    gap_width = gap_right - gap_left
                     
                     # Фізичний проміжок між краями цих двох конкретних блоків
                     gap_left = left_block["x_max"]
@@ -4931,16 +5041,16 @@ class TickerService:
                         is_valid_boundary = False
                         if kind == "dot":
                             is_valid_boundary = True
-                        # elif kind == "vacuum":
-                        #     gap_width = vac_end - vac_start
-                        #     if gap_width >= self.min_gap_width:
-                        #         is_valid_boundary = True
 
+                        # elif kind == "vacuum":
+                        #         vac_width = vac_end - vac_start
+                        #         if vac_width >= self.min_gap_width:
+                        #             is_valid_boundary = True
                         elif kind == "vacuum":
-                                vac_width = vac_end - vac_start
-                                if vac_width >= self.min_gap_width:
-                                    is_valid_boundary = True
-                        
+                            vac_width = vac_end - vac_start
+                            if vac_width >= max(self.min_gap_width,
+                                                int(getattr(self, 'strong_vacuum_px', 0))):
+                                is_valid_boundary = True
                         # Перевіряємо, що блоки не перекриваються і розділювач лежить саме між їхніми краями
                         if is_valid_boundary and gap_left <= gap_right and gap_left <= sep_center <= gap_right:
                             is_sentence_boundary = True
@@ -4962,7 +5072,7 @@ class TickerService:
                             width = int(vac_end - vac_start)
                             
                             # score беремо з gap_analysis (це final_score з логу GAP ANALYSIS)
-                            score = ga.get("raw_score", 0.0) 
+                            score = ga.get("final_score", 0.0)
                             decision = ga.get("decision", "UNKNOWN")
                             
                             logger.info(
@@ -5048,7 +5158,7 @@ class TickerService:
 
 
                 # 3. Візуалізація підтверджених меж (Gaps) — ПЕРСИКОВИЙ колір
-                for gap_idx, (gap_start, gap_end) in enumerate(confirmed_boundaries):
+            for gap_idx, (gap_start, gap_end) in enumerate(confirmed_boundaries):
                     mid_x = int((gap_start + gap_end) // 2)
                     gap_width = gap_end - gap_start
                     
@@ -5926,7 +6036,7 @@ class TickerService:
                             if word in _BAD_EXACT_AR:
                                 return True
                             for p in _BAD_PREFIX_AR:
-                                if word.startswith(p) and len(word) > len(p):
+                                if word.startswith(p) and len(p) < len(word) <= 4:
                                     return True
                             return False
 
@@ -6007,7 +6117,7 @@ class TickerService:
                         is_truncated = True
                         truncation_reason = "tatweel_tail_trimmed"
 
-                    if not is_truncated and msg.fragments:
+                    if self.is_rtl and not is_truncated and msg.fragments:
                         _fx = getattr(msg.fragments[0], "x_min", None)
                         if _fx is not None and _fx <= 30:
                             is_truncated = True
@@ -6141,8 +6251,11 @@ class TickerService:
                     saved_words = self._normalize_text(clean_text).split()  # ✅
                     if saved_words:
                         probe = saved_words[:3] + saved_words[-3:]
+                        # keys_to_remove = [k for k in list(self._gap_history)
+                        #                   if any(w and w in k for w in probe)]
+
                         keys_to_remove = [k for k in list(self._gap_history)
-                                          if any(w and w in k for w in probe)]
+                                          if any(w and w in k.split('|') for w in probe)]
                         for k in keys_to_remove:
                             del self._gap_history[k]
 

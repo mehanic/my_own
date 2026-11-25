@@ -604,9 +604,15 @@ class TickerAssembler:
                     if b not in self.current_message.boundaries:
                         self.current_message.boundaries.append(b)
                         self.current_message.boundary_frames.append(fragment.frame_index)
-                self.current_message.ocr_confidence = (
-                    sum(f.confidence for f in self.current_message.fragments)
-                    / len(self.current_message.fragments))
+                # self.current_message.ocr_confidence = (
+                #     sum(f.confidence for f in self.current_message.fragments)
+                #     / len(self.current_message.fragments))
+
+                _fr = self.current_message.fragments
+                _w = [len(f.text) for f in _fr]
+                if sum(_w) > 0:
+                    self.current_message.ocr_confidence = (
+                        sum(f.confidence * wi for f, wi in zip(_fr, _w)) / sum(_w))
                 self.stats["merges_performed"] += 1
                 return True, "merged_boundary_ignored"
             else:
@@ -877,13 +883,23 @@ class TickerAssembler:
                     )
 
         # Перераховуємо середню впевненість OCR.
-        fragments = self.current_message.fragments
+        # fragments = self.current_message.fragments
 
+        # if fragments:
+        #     self.current_message.ocr_confidence = (
+        #         sum(f.confidence for f in fragments)
+        #         / len(fragments)
+        #     )
+
+
+        fragments = self.current_message.fragments
         if fragments:
-            self.current_message.ocr_confidence = (
-                sum(f.confidence for f in fragments)
-                / len(fragments)
-            )
+            _w = [len(f.text) for f in fragments]
+            if sum(_w) > 0:
+                self.current_message.ocr_confidence = (
+                    sum(f.confidence * wi for f, wi in zip(fragments, _w))
+                    / sum(_w)
+                )
 
         self.stats["merges_performed"] += 1
 
