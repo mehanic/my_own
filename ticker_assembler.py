@@ -273,6 +273,51 @@ class TickerAssembler:
             return 0.0
         return difflib.SequenceMatcher(None, a, b, autojunk=False).ratio()
 
+    # А5в: пороги «це повтор уже збереженої новини».
+    # MIN — нижче 4 слів збігаються випадкові ланцюжки прийменників;
+    # SHARE — частка слів кандидата, за якої він уже не новина, а перечитання.
+    REPEAT_RUN_MIN = 4
+    REPEAT_SHARE_MIN = 0.6
+
+    def _repeat_run_vs_recent(self, words: list) -> tuple[int, float]:
+        """А5в: наскільки кандидат повторює вже збережені новини.
+
+        Повертає (найдовший суцільний прогін, частка спільних слів із тією
+        самою новиною). Два сигнали разом: прогін відсікає випадкові збіги
+        прийменників, частка ловить те саме речення, прочитане OCR інакше
+        (مفاوضات/وضات рве прогін, але не частку).
+
+        Порівняння слів нечітке (_word_similarity >= 0.8: рівність, префікс
+        обрізаного слова або висока схожість).
+        """
+        if not words:
+            return 0, 0.0
+        best_run, best_share = 0, 0.0
+        for saved_text in self.recent_messages:
+            sw = self.normalize_arabic_text(saved_text).split()
+            if not sw:
+                continue
+            prev = [0] * (len(sw) + 1)
+            run = 0
+            for i in range(1, len(words) + 1):
+                cur = [0] * (len(sw) + 1)
+                for j in range(1, len(sw) + 1):
+                    if self._word_similarity(words[i - 1], sw[j - 1]) >= 0.8:
+                        cur[j] = prev[j - 1] + 1
+                        run = max(run, cur[j])
+                prev = cur
+            if run > best_run:
+                used = [False] * len(sw)
+                hit = 0
+                for w in words:
+                    for j, v in enumerate(sw):
+                        if not used[j] and self._word_similarity(w, v) >= 0.8:
+                            used[j] = True
+                            hit += 1
+                            break
+                best_run, best_share = run, hit / len(words)
+        return best_run, best_share
+
     def _find_word_overlap(self, left_words: list, right_words: list) -> int:
         max_size = min(len(left_words), len(right_words), 15)
         for size in range(max_size, 0, -1):
@@ -515,6 +560,27 @@ class TickerAssembler:
 
         # Перший фрагмент: створюємо нове повідомлення.
         if self.current_message is None:
+            # 🆕 А5в: T-хвіст із ПОРОЖНІМ буфером.
+            # А5б (нижче), D1 і ПРАВИЛО 2 у сервісі починаються з `if cur_w`,
+            # тобто працюють лише коли буфер непорожній. Але save_now() чистить
+            # буфер після кожної F-групи, тож на момент приходу групи 0 нової
+            # панорами буфер порожній — і перечитаний хвіст уже збереженої
+            # новини ставав ОКРЕМОЮ новиною. Єдиний незалежний від буфера
+            # захист (C-DROP) геометричний і вимагає, щоб група лежала ЦІЛКОМ
+            # у зоні дублювання, тож група на межі зони проходила наскрізь.
+            if (getattr(fragment, "tail_of_saved", False)
+                    and not getattr(fragment, "left_incomplete", False)
+                    and self.recent_messages):
+                _nw = self.normalize_arabic_text(new_text).split()
+                _run, _share = self._repeat_run_vs_recent(_nw)
+                if _nw and _run >= self.REPEAT_RUN_MIN and _share >= self.REPEAT_SHARE_MIN:
+                    self.stats["dropped_no_novelty"] += 1
+                    logger.info(
+                        "🛡️ А5в: T-хвіст не став новиною — прогін %d сл., %.0f%% "
+                        "слів уже збережені: %s...", _run, _share * 100, new_text[:40]
+                    )
+                    return True, "duplicate_history"
+
             self.current_message = TickerMessage(
                 message_id=(
                     f"ticker_{self.channel}_{uuid.uuid4().hex[:8]}"
