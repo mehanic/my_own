@@ -268,6 +268,11 @@ class TickerService:
         self.emitted_ids: List[str] = []
         self._supersedes_id: Optional[str] = None
         self.EMITTED_KEEP = 60         # ~10 хв при темпі ~6 емісій/хв > петлі 5.5 хв
+        # 🆕 D16: спільний суцільний прогін слів із недавньою емісією.
+        # MIN — нижче 4 слів збігаються випадкові ланцюжки прийменників;
+        # DROP — частка кандидата, за якої він уже не новина, а повтор.
+        self.SHARED_RUN_MIN = 4
+        self.SHARED_RUN_DROP = 0.6
 
                 # 🆕 FLIP: Ініціалізація ізольованого обробника вертикального тікера
         self.ticker_motion = self.profile.get('ticker_motion', 'horizontal_scroll')
@@ -5846,6 +5851,36 @@ class TickerService:
                     break
         return hit / len(short)
 
+    def _shared_run_with_emitted(self, words: List[str]):
+        """D16: найдовший СУЦІЛЬНИЙ прогін слів, спільний з недавніми емісіями.
+
+        Повертає (довжина, старт_у_кандидаті, id_емісії, слова_тієї_емісії).
+        Порівняння fuzzy (_fuzzy_eq), бо та сама стрічка читається OCR двічі
+        з різними помилками: مفاوضات/وضات, في/فيب.
+
+        Навіщо: усі гейти _check_emission_duplicate завʼязані на схожість
+        довжин (|Δlen|<=2, len(a)<=len(b)+2), тому гібрид «хвіст уже
+        збереженої новини + новий заголовок» проходить ЗАВЖДИ — він довший
+        за оригінал. Прогін від довжин не залежить.
+        """
+        best = (0, 0, None, [])
+        if not words:
+            return best
+        for saved_id, saved in list(zip(self.emitted_ids, self.emitted_norm))[-self.EMITTED_KEEP:]:
+            sw = saved.split()
+            if not sw:
+                continue
+            prev = [0] * (len(sw) + 1)
+            for i in range(1, len(words) + 1):
+                cur = [0] * (len(sw) + 1)
+                for j in range(1, len(sw) + 1):
+                    if self._fuzzy_eq(words[i - 1], sw[j - 1]):
+                        cur[j] = prev[j - 1] + 1
+                        if cur[j] > best[0]:
+                            best = (cur[j], i - cur[j], saved_id, sw)
+                prev = cur
+        return best
+
     def _check_emission_duplicate(self, text: str) -> Optional[str]:
         """
         П5: порівнює кандидат з останніми емісіями (нормалізовані слова,
@@ -6145,6 +6180,57 @@ class TickerService:
 
                     if is_glued:
                         logger.debug(f"🟧 Відкинуто дубльовану склейку: '{clean_text[:50]}...'")
+                        continue
+
+                    # 🛡️ ФІЛЬТР 3b (🆕 D16): спільний суцільний прогін з недавньою
+                    # емісією. Гейти ФІЛЬТРА 4 нижче працюють лише на кандидатах,
+                    # схожих за довжиною; гібрид «хвіст збереженої новини + новий
+                    # заголовок» довший за оригінал і проходить їх усі.
+                    _cand_w = self._normalize_text(clean_text).split()
+                    _raw_w = clean_text.split()
+                    _run, _run_at, _run_id, _run_sw = self._shared_run_with_emitted(_cand_w)
+
+                    # (а) прогін на початку кандидата = хвіст попередньої новини,
+                    #     за ним іде справжній новий текст. Ріжемо голову, не новину.
+                    #     Робимо це ПЕРШИМ: інакше правило (б) відкинуло б гібрид
+                    #     цілком, разом із новиною, якої більше ніде немає.
+                    if (_run >= self.SHARED_RUN_MIN and _run_at <= 1
+                            and len(_cand_w) == len(_raw_w)):
+                        _rest = _raw_w[_run_at + _run:]
+                        if len(_rest) >= 4 and len(' '.join(_rest)) >= 20:
+                            logger.info(
+                                "✂️ D16: зрізано хвіст попередньої новини "
+                                "(%d сл. з %s): '%s' → '%s'",
+                                _run_at + _run, _run_id,
+                                clean_text[:40], ' '.join(_rest)[:40]
+                            )
+                            clean_text = ' '.join(_rest)
+                            words = _rest
+                            is_truncated = True
+                            truncation_reason = truncation_reason or "glued_tail_trimmed"
+                            _cand_w = self._normalize_text(clean_text).split()
+                            _run, _run_at, _run_id, _run_sw = \
+                                self._shared_run_with_emitted(_cand_w)
+                        else:
+                            logger.info(
+                                "♻️ D16: відкинуто хвіст-повтор (залишок %d сл.): %s",
+                                len(_rest), clean_text[:60]
+                            )
+                            continue
+
+                    # (б) кандидат — переважно повтор уже емітованого.
+                    #     Прогін >= MIN відсікає випадкові збіги прийменників,
+                    #     мішковий overlap ловить те саме речення, прочитане OCR
+                    #     інакше (مفاوضات/وضات рве прогін, але не overlap).
+                    if (_run >= self.SHARED_RUN_MIN and _cand_w and _run_sw
+                            and self._fuzzy_word_overlap(_cand_w, _run_sw)
+                            >= self.SHARED_RUN_DROP):
+                        logger.info(
+                            "♻️ D16: відкинуто повтор (прогін %d сл., overlap %.2f "
+                            "з %s): %s", _run,
+                            self._fuzzy_word_overlap(_cand_w, _run_sw),
+                            _run_id, clean_text[:60]
+                        )
                         continue
 
                     # 🛡️ ФІЛЬТР 4 (🔧 П5): нечіткі дублі проти історії емісій
